@@ -1052,7 +1052,7 @@ end
 local function drawTabs()
     local list, byId = Data.Tabs(gameProfessions(), model.professions)
     model.tabs = byId
-    local entries = { { prof = "all", label = "All professions", texture = ns.ICON } }
+    local entries = { { prof = "all", label = "All professions", texture = ns.STALL_ICON } }
     for _, p in ipairs(list) do
         entries[#entries + 1] = { prof = p.id, label = p.name, texture = professionTexture(p.id) }
     end
@@ -1075,11 +1075,11 @@ end
 local function drawHeader()
     if state.prof == "all" then
         frame.headTitle:SetText("All professions")
-        frame.headIcon:SetTexture(ns.ICON)
+        frame.headIcon:SetTexture(ns.STALL_ICON)
     else
         local p = model.tabs[state.prof]
         frame.headTitle:SetText(p.name)
-        frame.headIcon:SetTexture(professionTexture(p.id) or ns.ICON)
+        frame.headIcon:SetTexture(professionTexture(p.id) or ns.STALL_ICON)
     end
     local known, total = Data.Coverage(model.recipes, state.prof, state.member)
     frame.barFill:SetShown(known > 0)

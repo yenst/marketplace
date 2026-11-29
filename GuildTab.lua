@@ -90,7 +90,7 @@ local function create()
     local ok, button = pcall(CreateFrame, "CheckButton", "MarketplaceGuildTab", frame, "CommunitiesFrameTabTemplate")
     if ok and button and type(button.Icon) == "table" then
         tab = button
-        tab.Icon:SetTexture(ns.ICON)
+        tab.Icon:SetTexture(ns.STALL_ICON)
         tab.tooltip = "Marketplace"
         tab:SetScript("OnClick", onClick)
         tab:SetScript("OnEnter", function(self)
@@ -101,7 +101,7 @@ local function create()
         end)
         tab:SetScript("OnLeave", function() GameTooltip:Hide() end)
     else
-        tab = ns.W.IconButton(frame, 40, ns.ICON, "Mkt", function()
+        tab = ns.W.IconButton(frame, 40, ns.STALL_ICON, "Mkt", function()
             return "Marketplace", "Who in the guild can craft what."
         end, onClick)
     end

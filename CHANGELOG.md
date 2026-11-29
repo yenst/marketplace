@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12
+
+- New icon: low-poly beaver mascot for the addon list, window header, minimap button, chat messages, and tooltips. The market stall icon stays on the guild window tab and the All professions tab.
+
 ## 0.1.11
 
 - Sorting: added a Sort dropdown to the filter bar (Name, Skill low-to-high, Skill high-to-low, Online first, and Most crafters), remembered between sessions.

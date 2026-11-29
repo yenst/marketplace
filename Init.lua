@@ -4,6 +4,7 @@ local ADDON, ns = ...
 ns.name = ADDON
 ns.TITLE = "Marketplace"
 ns.ICON = "Interface\\AddOns\\Marketplace\\Media\\icon"
+ns.STALL_ICON = "Interface\\AddOns\\Marketplace\\Media\\stall"
 
 local listeners = {}
 
