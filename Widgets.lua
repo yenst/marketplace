@@ -300,6 +300,9 @@ function W.Window(globalName, width, height, title, onMove)
     bar:SetPoint("TOPLEFT")
     bar:SetPoint("TOPRIGHT")
     bar:SetHeight(30)
+    if frame.GetFrameLevel and bar.SetFrameLevel then
+        bar:SetFrameLevel((frame:GetFrameLevel() or 0) + 10)
+    end
     bar:EnableMouse(true)
     bar:RegisterForDrag("LeftButton")
     bar:SetScript("OnDragStart", function() frame:StartMoving() end)
@@ -328,6 +331,10 @@ function W.Window(globalName, width, height, title, onMove)
 
     local close = W.Button(bar, "x", 20, 20, function() frame:Hide() end)
     close:SetPoint("RIGHT", -6, 0)
+    if bar.GetFrameLevel and close.SetFrameLevel then
+        close:SetFrameLevel((bar:GetFrameLevel() or 0) + 1)
+    end
+    frame.close = close
     return frame
 end
 

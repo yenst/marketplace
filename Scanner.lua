@@ -125,11 +125,11 @@ function Scanner.Meta(id)
         return misses[id] ~= true and misses[id] or nil
     end
     local info = T and T.GetRecipeInfo and T.GetRecipeInfo(id)
-    if not info or not info.name then
+    if not info or not info.name or info.name == "" then
         -- Remembered for the session, so redraws don't ask again (unless
         -- the spell name is still loading).
         local fallback = Scanner.CatalogMeta(id)
-        if not fallback or fallback.name then
+        if not fallback or (fallback.name and fallback.name ~= "") then
             misses[id] = fallback or true
         end
         return fallback
@@ -166,6 +166,16 @@ function Scanner.CatalogMeta(id)
         name = type(spell) == "table" and spell.name or spell
     elseif GetSpellInfo then
         name = GetSpellInfo(id)
+    end
+    if (not name or name == "") and found.entry.c then
+        if C_Item and C_Item.GetItemNameByID then
+            name = C_Item.GetItemNameByID(found.entry.c)
+        elseif GetItemInfo then
+            name = GetItemInfo(found.entry.c)
+        end
+    end
+    if name == "" then
+        name = nil
     end
     local meta = { name = name, item = found.entry.c, prof = found.prof, cat = 0, reagents = {} }
     if name then

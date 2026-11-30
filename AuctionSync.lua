@@ -22,6 +22,9 @@ AuctionSync.VERSION = "1"
 AuctionSync.REQUEST_GAP = 30
 AuctionSync.OFFER_WAIT = 4
 AuctionSync.TRANSFER_STALL = 15
+AuctionSync.PASSIVE_INTERVAL = 900  -- 15 minutes between passive checks
+AuctionSync.PASSIVE_MIN_DELTA = 300 -- ignore passive offers <5 min newer than ours
+AuctionSync.SCAN_ANNOUNCE_DELAY = 10
 
 local MAX_LINE = 250
 local MAX_ITEMS = 50000
@@ -164,12 +167,35 @@ end
 
 -- Session state -------------------------------------------------------------
 
-local status = nil       -- { phase, at, done, got, total, from, imported, stamp, offers, gen }
+local status = nil       -- { phase, at, done, got, total, from, imported, stamp, offers, gen, passive }
 local sendStatus = nil   -- { hash, sent, total } while streaming our scan out
 local pendingOffer = nil -- { token, stamp, count, hash }
-local prepared = nil     -- { stamp, count, hash, prices, by } cached for an active offer
-local incoming = nil     -- { sender, decoder, gen }
+local pendingPull = nil  -- { token, hash } jittered auto-pull for an unsolicited offer
+local prepared = nil     -- { scannedAt, count, hash, prices, by } cached for an active offer
+local incoming = nil     -- { sender, decoder }
+local lastPassiveAt = -math.huge
+local announceToken = nil
 local genCounter = 0
+
+local function debug(msg)
+    if ns.db and ns.db.settings and ns.db.settings.debug then
+        ns.Print("|cff8c949fah sync:|r " .. msg)
+    end
+end
+
+local function syncEnabled()
+    return not (ns.db and ns.db.settings and ns.db.settings.ahSync == false)
+end
+
+local function passiveEnabled()
+    return syncEnabled()
+        and not (ns.db and ns.db.settings and ns.db.settings.ahAutoSync == false)
+        and ns.AH ~= nil and ns.AH.HasAuctionator ~= nil and ns.AH.HasAuctionator()
+end
+
+local function inCombat()
+    return InCombatLockdown ~= nil and InCombatLockdown() == true
+end
 
 local function nextGen()
     genCounter = genCounter + 1
@@ -309,6 +335,56 @@ local function scheduleOffer(peerStamp)
     end
 end
 
+local function scheduleAutoPull(sender, stamp, count, hash)
+    if not passiveEnabled() or inCombat() or incoming or sendStatus then
+        return
+    end
+    if status and not status.done then
+        return
+    end
+    if stamp < currentStamp() + AuctionSync.PASSIVE_MIN_DELTA then
+        return
+    end
+    if pendingPull and pendingPull.hash == hash then
+        return
+    end
+    local token = {}
+    pendingPull = { token = token, hash = hash }
+    local wait = 1.5 + math.random() * 3.0
+    local function pull()
+        if not (pendingPull and pendingPull.token == token) then
+            return
+        end
+        pendingPull = nil
+        if not passiveEnabled() or inCombat() or incoming or sendStatus then
+            return
+        end
+        if stamp < currentStamp() + AuctionSync.PASSIVE_MIN_DELTA then
+            return
+        end
+        local s = {
+            at = time(),
+            phase = "waiting",
+            from = shortName(sender),
+            total = count,
+            wantHash = hash,
+            passive = true,
+            gen = nextGen(),
+        }
+        status = s
+        lastPassiveAt = time()
+        debug("auto-pulling newer scan from " .. s.from)
+        sendControl(string.format("G:%s:%s:%d:%s", AuctionSync.VERSION, sender, stamp, hash))
+        armStallTimer(s)
+        notify()
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(wait, pull)
+    else
+        pull()
+    end
+end
+
 function handlers.Q(sender, rest)
     if ns.Sync.IsMe(sender) then
         return
@@ -318,6 +394,7 @@ function handlers.Q(sender, rest)
     if version ~= AuctionSync.VERSION or not peerStamp then
         return
     end
+    lastPassiveAt = time()
     scheduleOffer(peerStamp)
 end
 
@@ -327,34 +404,53 @@ function handlers.O(sender, rest)
     if version ~= AuctionSync.VERSION or not stamp or not count or count <= 0 or count > MAX_ITEMS then
         return
     end
-    if pendingOffer and not ns.Sync.IsMe(sender) then
+    if ns.Sync.IsMe(sender) then
+        return
+    end
+    if pendingOffer then
         if not offerBeats(pendingOffer.stamp, pendingOffer.count, pendingOffer.hash, stamp, count, hash) then
             pendingOffer = nil
         end
     end
-    if status and status.phase == "asking" and not ns.Sync.IsMe(sender) and stamp > (status.stamp or 0) then
-        status.offers[#status.offers + 1] = {
-            sender = sender,
-            stamp = stamp,
-            count = count,
-            hash = hash,
-        }
+    if status and status.phase == "asking" then
+        local minDelta = status.passive and AuctionSync.PASSIVE_MIN_DELTA or 1
+        if stamp >= (status.stamp or 0) + minDelta then
+            status.offers[#status.offers + 1] = {
+                sender = sender,
+                stamp = stamp,
+                count = count,
+                hash = hash,
+            }
+        end
+        return
     end
+    -- Unsolicited offer (e.g. a guildmate just finished a full AH scan).
+    scheduleAutoPull(sender, stamp, count, hash)
 end
 
 function handlers.G(sender, rest)
     local version, to, stampStr, hash = rest:match("^(%d+):([^:]+):(%d+):(%x+)$")
     local stamp = tonumber(stampStr)
-    if version ~= AuctionSync.VERSION or not stamp or not ns.Sync.IsMe(to) then
+    if version ~= AuctionSync.VERSION or not stamp then
+        return
+    end
+    -- Another guildmate already asked for this scan; drop our pending auto-pull.
+    if pendingPull and pendingPull.hash == hash then
+        pendingPull = nil
+    end
+    lastPassiveAt = time()
+    if not ns.Sync.IsMe(to) then
         return
     end
     pendingOffer = nil
     if prepared and prepared.hash == hash then
+        debug("streaming prepared scan (" .. prepared.count .. " items)")
         startSending(prepared, hash)
         return
     end
     local snap = ns.AH and ns.AH.BestSnapshot and ns.AH.BestSnapshot()
     if snap and snap.count > 0 and snap.scannedAt >= stamp then
+        debug("streaming scan (" .. snap.count .. " items)")
         startSending(snap, hash)
     end
 end
@@ -368,9 +464,15 @@ function handlers.S(sender, rest)
     if version ~= AuctionSync.VERSION or not stamp or not count or count <= 0 or count > MAX_ITEMS then
         return
     end
+    if pendingPull and pendingPull.hash == hash then
+        pendingPull = nil
+    end
+    lastPassiveAt = time()
     local wantByRequest = status and (status.phase == "waiting" or status.phase == "asking") and status.wantHash == hash
-    if not wantByRequest and stamp <= currentStamp() then
-        return
+    if not wantByRequest then
+        if not passiveEnabled() or stamp <= currentStamp() then
+            return
+        end
     end
     local who = (scanner and scanner ~= "") and scanner or shortName(sender)
     local dec = AuctionSync.NewDecoder(stamp, count, hash, who)
@@ -382,6 +484,7 @@ function handlers.S(sender, rest)
     s.wantHash = hash
     status = s
     incoming = { sender = sender, decoder = dec }
+    debug(string.format("receiving %d prices from %s", count, who))
     armStallTimer(s)
     notify()
 end
@@ -433,18 +536,23 @@ function handlers.E(sender, rest)
         safeStamp = nowTime
     end
     local count, imported = ns.AH.ImportSnapshot(prices, safeStamp, dec.scanner)
+    lastPassiveAt = time()
     local s = status and not status.done and status or { at = time() }
     s.from = dec.scanner
     s.got = count
     s.total = count
     s.imported = imported
     status = s
+    debug(string.format("updated %d prices from %s (%d into Auctionator)", count, dec.scanner or "guild", imported))
     finishStatus(s, "updated")
     ns.Refresh()
 end
 
 function AuctionSync.OnMessage(prefix, text, channel, sender)
     if prefix ~= AuctionSync.PREFIX or channel ~= "GUILD" or type(text) ~= "string" then
+        return
+    end
+    if not syncEnabled() then
         return
     end
     local kind, rest = text:match("^(%a):(.+)$")
@@ -474,28 +582,23 @@ local function pickBestOffer(s)
     s.from = shortName(best.sender)
     s.total = best.count
     s.wantHash = best.hash
+    debug("requesting scan from " .. s.from)
     sendControl(string.format("G:%s:%s:%d:%s", AuctionSync.VERSION, best.sender, best.stamp, best.hash))
     armStallTimer(s)
     notify()
 end
 
--- Asks the guild if anyone has a more recent Auctionator scan.
--- Returns true, or false and reason ("guild" or "wait").
-function AuctionSync.RequestNewer()
-    if not (IsInGuild and IsInGuild()) or not ns.db then
-        return false, "guild"
-    end
-    if AuctionSync.Cooldown() > 0 then
-        return false, "wait"
-    end
+local function startQuery(passive)
     local s = {
         at = time(),
         phase = "asking",
         stamp = currentStamp(),
         offers = {},
+        passive = passive == true,
         gen = nextGen(),
     }
     status = s
+    lastPassiveAt = time()
     sendControl(string.format("Q:%s:%d", AuctionSync.VERSION, s.stamp))
     notify()
     local gen = s.gen
@@ -511,6 +614,82 @@ function AuctionSync.RequestNewer()
     return true
 end
 
+-- Asks the guild if anyone has a more recent Auctionator scan.
+-- Returns true, or false and reason ("disabled", "guild", or "wait").
+function AuctionSync.RequestNewer()
+    if not syncEnabled() then
+        return false, "disabled"
+    end
+    if not (IsInGuild and IsInGuild()) or not ns.db then
+        return false, "guild"
+    end
+    if AuctionSync.Cooldown() > 0 then
+        return false, "wait"
+    end
+    debug("manual check for newer AH prices")
+    return startQuery(false)
+end
+
+-- Passive background check for Auctionator users (at login and periodically).
+-- Skips if disabled, without Auctionator, in combat, busy, or recently synced.
+function AuctionSync.PassiveCheck(immediate)
+    if not passiveEnabled() or not (IsInGuild and IsInGuild()) or not ns.db then
+        return false, "disabled"
+    end
+    if inCombat() or AuctionSync.Cooldown() > 0 then
+        return false, "busy"
+    end
+    if time() - lastPassiveAt < AuctionSync.PASSIVE_INTERVAL then
+        return false, "recent"
+    end
+    if immediate ~= true and C_Timer and C_Timer.After then
+        C_Timer.After(math.random() * 45, function() AuctionSync.PassiveCheck(true) end)
+        return true
+    end
+    debug("passive check for newer AH prices")
+    return startQuery(true)
+end
+
+-- Called when a local full Auctionator scan finishes: announces an offer so
+-- online guild Auctionator users with older data can pull it in the background.
+function AuctionSync.AnnounceScan(immediate)
+    if not passiveEnabled() or not (IsInGuild and IsInGuild()) or not ns.db then
+        return false
+    end
+    local token = {}
+    announceToken = token
+    local function post()
+        if announceToken ~= token then
+            return
+        end
+        announceToken = nil
+        if not passiveEnabled() or not (IsInGuild and IsInGuild()) or inCombat() then
+            return
+        end
+        local snap = ns.AH and ns.AH.BestSnapshot and ns.AH.BestSnapshot()
+        if not snap or snap.count == 0 or (snap.scannedAt or 0) <= 0 then
+            return
+        end
+        local hash = AuctionSync.Hash(snap.prices)
+        prepared = {
+            scannedAt = snap.scannedAt,
+            count = snap.count,
+            hash = hash,
+            prices = snap.prices,
+            by = snap.by or myDisplayName(),
+        }
+        lastPassiveAt = time()
+        debug(string.format("announcing local scan (%d items)", snap.count))
+        sendControl(string.format("O:%s:%d:%d:%s", AuctionSync.VERSION, snap.scannedAt, snap.count, hash))
+    end
+    if immediate ~= true and C_Timer and C_Timer.After then
+        C_Timer.After(AuctionSync.SCAN_ANNOUNCE_DELAY, post)
+    else
+        post()
+    end
+    return true
+end
+
 function AuctionSync.Cooldown()
     if sendStatus then
         return AuctionSync.REQUEST_GAP
@@ -520,6 +699,9 @@ function AuctionSync.Cooldown()
     end
     if not status.done then
         return AuctionSync.REQUEST_GAP
+    end
+    if status.passive then
+        return 0
     end
     return math.max(0, (status.at or 0) + AuctionSync.REQUEST_GAP - time())
 end
@@ -559,12 +741,19 @@ function AuctionSync.StatusText()
 end
 
 function AuctionSync.Reset()
-    status, sendStatus, pendingOffer, prepared, incoming = nil, nil, nil, nil, nil
+    status, sendStatus, pendingOffer, pendingPull, prepared, incoming = nil, nil, nil, nil, nil, nil
+    announceToken = nil
+    lastPassiveAt = -math.huge
     ns.Sync.CancelTag(SEND_TAG)
 end
 
 function AuctionSync.Init()
     if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
         C_ChatInfo.RegisterAddonMessagePrefix(AuctionSync.PREFIX)
+    end
+    if C_Timer and C_Timer.NewTicker then
+        C_Timer.NewTicker(AuctionSync.PASSIVE_INTERVAL, function()
+            AuctionSync.PassiveCheck()
+        end)
     end
 end

@@ -135,12 +135,13 @@ end
 local function indexRecipe(recipes, profID, profName, categories, recipeID, cat, crafter)
     local r = recipes[recipeID]
     local c = categories and categories[cat]
+    local cName = (c and c.name and c.name ~= "") and c.name or nil
     if not r then
-        r = { id = recipeID, prof = profID, profName = profName, cat = cat, catName = c and c.name or "Other", crafters = {} }
+        r = { id = recipeID, prof = profID, profName = profName, cat = cat, catName = cName or "Other", crafters = {} }
         recipes[recipeID] = r
     elseif cat and cat ~= 0 and (r.cat == 0 or r.catName == "Other") then
-        if c and c.name then
-            r.cat, r.catName = cat, c.name
+        if cName then
+            r.cat, r.catName = cat, cName
         elseif r.cat == 0 then
             r.cat = cat
         end
@@ -175,8 +176,18 @@ end
 --   names   = { [profID] = name } for professions nobody has
 function Data.Index(crafters, catalog, names)
     local recipes, professions = {}, {}
+    local canonicalByName = {}
+    for id, name in pairs(names or {}) do
+        if name and name ~= "" then
+            canonicalByName[name] = id
+        end
+    end
     for _, crafter in ipairs(crafters) do
-        for profID, p in pairs(crafter.professions) do
+        for rawProfID, p in pairs(crafter.professions) do
+            -- Forever can report child/expansion skill-line IDs with the same
+            -- profession name; merge them into the canonical tab ID so recipes
+            -- never vanish from that profession's tab.
+            local profID = (p.name and canonicalByName[p.name]) or rawProfID
             local prof = professions[profID]
             if not prof then
                 prof = { id = profID, name = p.name or ("Profession " .. profID), crafters = {} }
@@ -347,9 +358,11 @@ local function collectRecipe(id, r, filter, query, metaOf, itemName, acc)
     end
     local key = groupKey(filter.prof, favorite, nobody, r)
     local list = ensureGroup(acc, key, groupSortKey(filter.prof, favorite, nobody, r))
+    local hasName = meta.name and meta.name ~= ""
     list[#list + 1] = {
         recipe = r,
-        name = meta.name or ("Recipe " .. id),
+        name = hasName and meta.name or ("Recipe " .. id),
+        unresolved = not hasName,
         online = on,
         total = #r.crafters,
         favorite = favorite,
@@ -461,7 +474,9 @@ function Data.List(recipes, filter, metaOf, itemName)
     local items = {}
     for _, key in ipairs(acc.order) do
         local rows = acc.groups[key]
-        local collapsed = filter.collapsed and filter.collapsed[key] or false
+        -- Auto-expand collapsed headers while searching so matching recipes
+        -- are never hidden inside collapsed categories or "Not in your guild".
+        local collapsed = query == "" and filter.collapsed and filter.collapsed[key] or false
         items[#items + 1] = {
             header = true,
             label = key,

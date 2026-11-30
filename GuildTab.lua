@@ -51,7 +51,8 @@ local function place()
     else
         tab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 1, -36)
     end
-    tab:SetShown(IsInGuild())
+    local enabled = not (ns.db and ns.db.settings and ns.db.settings.guildTab == false)
+    tab:SetShown(enabled and IsInGuild())
 end
 
 local GuildTab = {}

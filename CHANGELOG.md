@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14
+
+- Passive background Auctionator sync: Auctionator users now automatically sync newer full scans with each other in the background (after login, every 15 minutes, and after local full scans) without needing the window open.
+- In-game Settings panel (**Options → AddOns → Marketplace**, or `/mkt settings`): toggle minimap button, tooltips, Guild window tab, Auction House tab, guild AH sync, background auto-sync, Auctionator DB import, default recipe/AH sort orders, sync debug output, and quick reset actions.
+- Window close & background indexing: raised the title bar and close button above child views and stopped closing the window from aborting in-progress Auction House indexing or background sync.
+- Profession list fixes: refreshed unresolved recipe names automatically once loaded (not only when searching), ignored empty cached recipe names, merged secondary Forever skill-line IDs with the same profession name into their canonical tab, showed recipe counts on collapsed headers, and auto-expanded collapsed groups while searching.
+
 ## 0.1.13
 
 - Auction House tab (`/mkt ah` or the right-edge Auction House icon): browse scanned Auctionator prices on the go with search (name or item ID), category and craftable filters, sorting (price, name, age), direct recipe links, and Auctionator shopping lists.

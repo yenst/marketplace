@@ -63,6 +63,12 @@ STANDARD_TEXT_FONT = "Fonts\\FRIZQT__.TTF"
 tinsert, wipe = table.insert, function(t) for k in pairs(t) do t[k] = nil end return t end
 C_AddOns = { IsAddOnLoaded = function() return false end }
 C_Timer = { After = function(_, fn) fn() end }
+local openedSettingsCat
+Settings = {
+    RegisterCanvasLayoutCategory = function(panel, name) return { panel = panel, name = name, GetID = function() return 42 end } end,
+    RegisterAddOnCategory = function() end,
+    OpenToCategory = function(id) openedSettingsCat = id end,
+}
 C_ChatInfo = { RegisterAddonMessagePrefix = function() return true end, SendAddonMessage = function() return 0 end }
 IsInGuild = function() return false end
 UnitName = function() return "Tester" end
@@ -1017,7 +1023,8 @@ do
     assert(readCount == 0, "AH tab skips full DB rebuild when snapshot version hasn't changed")
     ns.AH.ReadDatabase = origRead
 
-    -- Time-sliced build handles >400 items across frames without dropping entries.
+    -- Time-sliced build handles >400 items across frames without dropping entries,
+    -- and closing the window mid-build still lets it finish cleanly.
     for i = 1, 500 do
         ahDB[tostring(50000 + i)] = { m = 1000 + i, l = { [todayDay] = 1000 + i }, h = { [todayDay] = 1000 + i } }
     end
@@ -1025,8 +1032,51 @@ do
     timers = {}
     ns.Window.Refresh()
     assert(win.ah.headSummary.text:find("Indexing "), "large DB builds incrementally across frames")
+    win.close.scripts.OnClick(win.close)
+    assert(not win.shown, "close button hides the window even while indexing")
     flush()
-    assert(win.ah.headSummary.text:find("504 items"), "time-sliced build completes with all items: " .. tostring(win.ah.headSummary.text))
+    win:Show()
+    assert(win.ah.headSummary.text:find("504 items"), "time-sliced build completes even after closing window: " .. tostring(win.ah.headSummary.text))
+
+    -- Passive background sync works for Auctionator users while the window is closed:
+    -- an unsolicited offer (>5 min newer) triggers auto-pull and imports in the background.
+    win:Hide()
+    ns.AuctionSync.Reset()
+    out = {}
+    timers = {}
+    local bgStamp = time() + 600
+    local bgPrices = { [2592] = 3333, [7068] = 77777 }
+    local bgLines, bgHash, bgCount = ns.AuctionSync.Encode(bgPrices, bgStamp, "Dan")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("O:1:%d:%d:%s", bgStamp, bgCount, bgHash), "GUILD", "Dan-Mirage")
+    flush()
+    assert(ahSent("^G:1:Dan%-Mirage:" .. bgStamp .. ":" .. bgHash), "passive Auctionator user auto-pulls newer unsolicited offer while window is closed")
+    for _, line in ipairs(bgLines) do
+        fire("CHAT_MSG_ADDON", "MktAH", line, "GUILD", "Dan-Mirage")
+    end
+    assert(not win.shown, "passive background sync does not pop the window open")
+    assert(MarketplaceDB.ah["Mirage"].prices[7068] == 77777, "passive background sync saves newer prices")
+
+    -- Blizzard Settings panel registered at login and /mkt settings opens it.
+    assert(ns.SettingsPanel.Frame() ~= nil, "Settings panel builds canvas frame")
+    assert(ns.SettingsPanel.CategoryID() == 42, "Settings panel registers with Blizzard Settings")
+    SlashCmdList.MARKETPLACE("settings")
+    assert(openedSettingsCat == 42, "/mkt settings opens Blizzard Settings category")
+
+    MarketplaceDB.settings.ahTab = false
+    win:Show()
+    assert(not win.ahTab.shown and win.browse.shown, "disabling ahTab hides AH tab and switches back to Professions")
+    MarketplaceDB.settings.ahTab = true
+    ns.Window.Refresh()
+    assert(win.ahTab.shown, "re-enabling ahTab shows AH tab again")
+
+    MarketplaceDB.settings.guildTab = false
+    ns.GuildTab.Update()
+    flush()
+    assert(not ns.guildTab.shown, "disabling guildTab hides Guild window tab")
+    MarketplaceDB.settings.guildTab = true
+    ns.GuildTab.Update()
+    flush()
+    assert(ns.guildTab.shown, "re-enabling guildTab restores Guild window tab")
 end
 
 print("smoke test passed")

@@ -615,13 +615,9 @@ function AuctionTab.Build(parent, opts)
     buildDetail()
     buildFooter()
     root:SetScript("OnHide", function()
+        hideMenus()
         loadGen = loadGen + 1
         loadQueue = nil
-        if model.building then
-            buildGen = buildGen + 1
-            model.building = false
-            model.built = false
-        end
     end)
     return root
 end
@@ -711,11 +707,14 @@ local function commitBuild(snap, version, realm, entries, byID, seenClass, named
     model.realm = realm
     model.built = true
     model.building = false
-    drawHeader()
-    drawFooter()
-    AuctionTab.ApplyFilters()
-    AuctionTab.DrawSync()
-    startNameLoader()
+    model.needsDraw = not (root and root:IsShown())
+    if root and root:IsShown() then
+        drawHeader()
+        drawFooter()
+        AuctionTab.ApplyFilters()
+        AuctionTab.DrawSync()
+        startNameLoader()
+    end
 end
 
 -- Time-sliced entry builder: processes up to BUILD_BATCH items (or ~4ms) per
@@ -737,7 +736,7 @@ local function startBuild()
     model.building = true
 
     local function step()
-        if gen ~= buildGen or not (root and root:IsShown()) then
+        if gen ~= buildGen then
             return
         end
         local startMs = debugprofilestop and debugprofilestop() or nil
@@ -980,10 +979,40 @@ function AuctionTab.DrawSync()
     if not (root and root:IsShown()) then
         return
     end
+    local disabled = ns.db and ns.db.settings and ns.db.settings.ahSync == false
+    if disabled then
+        root.syncText:SetText("Guild AH sync disabled in settings")
+        root.syncButton:SetDisabled(true)
+        return
+    end
     root.syncText:SetText(ns.AuctionSync.StatusText())
     local inGuild = IsInGuild and IsInGuild()
     local busy = ns.AuctionSync.Cooldown() > 0
     root.syncButton:SetDisabled(not inGuild or busy)
+end
+
+function AuctionTab.SetSort(sortID)
+    if not AH.SortInfo(sortID) then
+        return
+    end
+    state.sort, state.offset = sortID, 0
+    if ns.db and ns.db.settings then
+        ns.db.settings.ahSort = sortID
+    end
+    if root and root:IsShown() then
+        AuctionTab.ApplyFilters()
+    end
+end
+
+function AuctionTab.ClearNameCache()
+    if ns.db then
+        ns.db.itemNames = {}
+    end
+    requested = {}
+    model.built = false
+    if root and root:IsShown() then
+        AuctionTab.Refresh(true)
+    end
 end
 
 function AuctionTab.ApplyFilters()
@@ -1041,6 +1070,12 @@ function AuctionTab.Refresh(force)
     local version, realm = AH.Version(), AH.RealmKey()
     if not force and model.version == version and model.realm == realm then
         if model.built then
+            if model.needsDraw then
+                model.needsDraw = false
+                drawHeader()
+                drawFooter()
+                AuctionTab.ApplyFilters()
+            end
             AuctionTab.DrawSync()
             if model.snapshot and model.namedCount < model.snapshot.count and not loadQueue then
                 startNameLoader()

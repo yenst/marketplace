@@ -371,7 +371,10 @@ function AH.ImportSnapshot(prices, scannedAt, by)
         store.by = by
         store.count = count
     end
-    local imported = AH.ImportToAuctionator(clean, scannedAt or ns.Now())
+    local imported = 0
+    if not (ns.db and ns.db.settings and ns.db.settings.ahImport == false) then
+        imported = AH.ImportToAuctionator(clean, scannedAt or ns.Now())
+    end
     AH.MarkDirty()
     return count, imported
 end
@@ -470,14 +473,15 @@ function AH.HookScans(onScan)
         burstCount, pending = 0, false
         local store = AH.Store(false)
         local hadLocal = store and (store.localScannedAt or 0) > 0
-        if forceFull or n >= FULL_SCAN_MIN_ITEMS or (not hadLocal and n > 0) then
+        local isFull = forceFull or n >= FULL_SCAN_MIN_ITEMS or (not hadLocal and n > 0)
+        if isFull then
             local me = (ns.char and (ns.char.rosterName or ns.char.name)) or (UnitName and UnitName("player"))
             AH.RecordLocalScan(ns.Now(), me)
         else
             AH.MarkDirty()
         end
         if onScan then
-            onScan(n, forceFull)
+            onScan(n, isFull)
         end
     end
 

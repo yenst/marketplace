@@ -4,6 +4,12 @@ local ADDON, ns = ...
 -- and /marketplace (/mkt) slash commands.
 local DEFAULT_SETTINGS = {
     tooltips = true,
+    guildTab = true,
+    ahTab = true,
+    ahSync = true,
+    ahAutoSync = true,
+    ahImport = true,
+    debug = false,
 }
 
 local function initDB()
@@ -267,10 +273,16 @@ function handlers.PLAYER_LOGIN()
     noteRosterSelf()
     ns.Theme.Load()
     if ns.AH and ns.AH.HookScans then
-        ns.AH.HookScans(function() ns.Refresh() end)
+        ns.AH.HookScans(function(_, isFull)
+            ns.Refresh()
+            if isFull and ns.AuctionSync then
+                ns.AuctionSync.AnnounceScan()
+            end
+        end)
     end
     if ns.Minimap then ns.Minimap.Init() end
     if ns.GuildTab then ns.GuildTab.Init() end
+    if ns.SettingsPanel then ns.SettingsPanel.Init() end
     C_Timer.After(5, fixRealm)
     ns.Sync.RequestRoster()
     -- Give the guild roster and realm name a moment before saying hello.
@@ -294,6 +306,12 @@ function handlers.PLAYER_LOGIN()
         if changed then
             ns.Sync.Announce()
         end
+        -- Passive background AH sync for Auctionator users after recipe hello settles.
+        C_Timer.After(15, function()
+            if ns.AuctionSync then
+                ns.AuctionSync.PassiveCheck()
+            end
+        end)
     end)
 end
 
@@ -383,6 +401,7 @@ end)
 local HELP = {
     "/marketplace (or /mkt) - open the browser",
     "/mkt ah - open the Auction House prices tab",
+    "/mkt settings - open Marketplace settings",
     "/mkt status - what Marketplace knows about this character's professions",
     "/mkt guild - guildmates' professions received so far",
     "/mkt tooltips - show / hide guild crafters on item and pattern tooltips",
@@ -396,6 +415,8 @@ local HELP = {
 local COMMANDS = {
     [""] = function() ns.Window.Toggle() end,
     ah = function() ns.Window.ShowAuctions() end,
+    settings = function() if ns.SettingsPanel then ns.SettingsPanel.Open() end end,
+    options = function() if ns.SettingsPanel then ns.SettingsPanel.Open() end end,
     status = function() ns.Print("Professions: " .. professionSummary(ns.char)) end,
     guild = function()
         for _, line in ipairs(ns.Sync.Report()) do
@@ -404,11 +425,13 @@ local COMMANDS = {
     end,
     tooltips = function()
         ns.db.settings.tooltips = not ns.db.settings.tooltips
+        if ns.SettingsPanel then ns.SettingsPanel.Refresh() end
         ns.Print("Item tooltips " .. (ns.db.settings.tooltips and "on" or "off") .. ".")
     end,
     minimap = function() ns.ToggleMinimapButton() end,
     debug = function()
         ns.db.settings.debug = not ns.db.settings.debug
+        if ns.SettingsPanel then ns.SettingsPanel.Refresh() end
         ns.Print("Sync debug output " .. (ns.db.settings.debug and "on" or "off") .. ".")
     end,
     probe = function(args)

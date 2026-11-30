@@ -32,6 +32,24 @@ function Minimap.Init()
     ns.minimapIcon = icon
 end
 
+function ns.SetMinimapButton(show)
+    local settings = ns.db and ns.db.settings
+    if not settings then
+        return false
+    end
+    settings.minimap = settings.minimap or {}
+    settings.minimap.hide = not show
+    local icon = ns.minimapIcon
+    if icon then
+        if settings.minimap.hide then
+            icon:Hide("Marketplace")
+        else
+            icon:Show("Marketplace")
+        end
+    end
+    return icon ~= nil
+end
+
 -- /mkt minimap
 function ns.ToggleMinimapButton()
     local icon, settings = ns.minimapIcon, ns.db.settings
@@ -39,11 +57,10 @@ function ns.ToggleMinimapButton()
         ns.Print("The minimap button needs LibDBIcon, which isn't loaded.")
         return
     end
-    settings.minimap.hide = not settings.minimap.hide
-    if settings.minimap.hide then
-        icon:Hide("Marketplace")
-    else
-        icon:Show("Marketplace")
+    local show = settings.minimap and settings.minimap.hide == true
+    ns.SetMinimapButton(show)
+    if ns.SettingsPanel then
+        ns.SettingsPanel.Refresh()
     end
-    ns.Print("Minimap button " .. (settings.minimap.hide and "hidden" or "shown") .. ".")
+    ns.Print("Minimap button " .. (show and "shown" or "hidden") .. ".")
 end

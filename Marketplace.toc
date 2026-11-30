@@ -26,5 +26,6 @@ Window.lua
 GuildTab.lua
 Tooltip.lua
 Minimap.lua
+Settings.lua
 Probe.lua
 Core.lua

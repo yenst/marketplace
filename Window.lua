@@ -1100,6 +1100,11 @@ local function drawTabs()
         end
     end
     if frame.ahTab then
+        local showAH = not (ns.db and ns.db.settings and ns.db.settings.ahTab == false)
+        if not showAH and state.view == "ah" then
+            state.view = "professions"
+        end
+        frame.ahTab:SetShown(showAH)
         frame.ahTab:ClearAllPoints()
         frame.ahTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", -1, -48 - shown * (TAB_SIZE + 4) - 16)
         frame.ahTab:SetSelected(state.view == "ah")
@@ -1140,7 +1145,7 @@ local function drawHeaderRow(row, item)
     row.label:SetText(item.label)
     row.label:SetTextColor(unpack(Theme.text))
     row.label:SetAlpha(1)
-    row.count:SetText("")
+    row.count:SetText(item.collapsed and item.count and item.count > 0 and tostring(item.count) or "")
     row.dot:Hide()
     row.selectedBg:Hide()
 end
@@ -1614,6 +1619,15 @@ end
 
 -- Item names and icons load lazily; redraw once a burst of them arrived,
 -- without re-reading the guild roster or rebuilding the recipe index.
+local function hasUnresolvedItems()
+    for _, item in ipairs(model.items or {}) do
+        if item.unresolved then
+            return true
+        end
+    end
+    return false
+end
+
 local redrawQueued = false
 function Window.ItemDataArrived(itemID, success)
     if not frame or not frame:IsShown() then
@@ -1632,7 +1646,7 @@ function Window.ItemDataArrived(itemID, success)
         if not frame or not frame:IsShown() or state.view == "ah" then
             return
         end
-        if (state.query or "") ~= "" then
+        if (state.query or "") ~= "" or hasUnresolvedItems() then
             model.items, model.count = Data.List(model.recipes, state, function(id) return ns.Scanner.Meta(id) end, itemName)
             ensureSelection()
         end
@@ -1642,6 +1656,10 @@ function Window.ItemDataArrived(itemID, success)
 end
 
 function Window.ShowAuctions()
+    if ns.db and ns.db.settings and ns.db.settings.ahTab == false then
+        ns.Print("Auction House tab is disabled in Marketplace settings (/mkt settings).")
+        return
+    end
     if not frame then
         build()
     end
@@ -1650,6 +1668,20 @@ function Window.ShowAuctions()
     Window.Refresh()
     if frame.Raise then
         frame:Raise()
+    end
+end
+
+function Window.SetSort(key)
+    setSort(key)
+end
+
+function Window.ResetPosition()
+    if ns.db and ns.db.settings then
+        ns.db.settings.windowPos = nil
+    end
+    if frame then
+        frame:ClearAllPoints()
+        frame:SetPoint("CENTER")
     end
 end
 

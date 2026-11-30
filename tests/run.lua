@@ -874,6 +874,79 @@ test("AuctionSync encodes and decodes a multi-chunk full scan faithfully", funct
     eq(badOut, nil); eq(badErr, "corrupt")
 end)
 
+test("Settings flags gate Auctionator import, guild AH sync, and passive sync", function()
+    local prevA, prevDB, prevRealm, prevGuild = _G.Auctionator, ns.db, _G.GetRealmName, _G.IsInGuild
+    _G.GetRealmName = function() return "TestRealm" end
+    _G.IsInGuild = function() return true end
+    local rawDB = {}
+    _G.Auctionator = {
+        Constants = { SCAN_DAY_0 = 1577826000 },
+        API = { v1 = { GetAuctionPriceByItemID = function(_, id) return rawDB[tostring(id)] and rawDB[tostring(id)].m end } },
+        Database = { db = rawDB },
+    }
+    ns.db = { ah = {}, settings = { ahImport = false, ahSync = true, ahAutoSync = true } }
+    local count, imported = ns.AH.ImportSnapshot({ [999] = 4321 }, time(), "Alice")
+    eq(count, 1, "still saved to MarketplaceDB")
+    eq(imported, 0, "ahImport=false skips modifying Auctionator DB")
+    eq(rawDB["999"], nil, "Auctionator DB untouched when ahImport=false")
+
+    ns.db.settings.ahSync = false
+    local ok, reason = ns.AuctionSync.RequestNewer()
+    eq(ok, false); eq(reason, "disabled", "ahSync=false blocks manual check")
+
+    ns.db.settings.ahSync = true
+    ns.db.settings.ahAutoSync = false
+    local pOk, pReason = ns.AuctionSync.PassiveCheck(true)
+    eq(pOk, false); eq(pReason, "disabled", "ahAutoSync=false blocks passive check")
+
+    ns.db.settings.ahAutoSync = true
+    _G.Auctionator = nil
+    local noAO, noAReason = ns.AuctionSync.PassiveCheck(true)
+    eq(noAO, false); eq(noAReason, "disabled", "passive sync only runs when Auctionator is installed")
+
+    _G.Auctionator, ns.db, _G.GetRealmName, _G.IsInGuild = prevA, prevDB, prevRealm, prevGuild
+end)
+
+test("Data.List auto-expands collapsed headers on search and merges duplicate profession IDs", function()
+    local crafters = {
+        {
+            key = "Alice", name = "Alice", state = "addon",
+            professions = {
+                -- Secondary Forever skill-line ID sharing the canonical name "Blacksmithing".
+                [2477] = {
+                    id = 2477, name = "Blacksmithing", skill = 200, maxSkill = 300,
+                    recipes = { [501] = 10 },
+                    categories = { [10] = { name = "Weapons", parent = 0 } },
+                },
+            },
+        },
+    }
+    local catalog = { [164] = { [502] = { s = 150, src = "t" } } }
+    local recipes = ns.Data.Index(crafters, catalog, { [164] = "Blacksmithing" })
+    eq(recipes[501].prof, 164, "secondary skill-line ID merges into canonical Blacksmithing tab")
+
+    local meta = { [501] = { name = "Iron Sword" }, [502] = { name = "Steel Axe" } }
+    local metaOf = function(id) return meta[id] end
+    local collapsed = { Weapons = true, [ns.Data.NOBODY] = true }
+
+    -- Without a query, collapsed groups stay collapsed.
+    local browsed = ns.Data.List(recipes, { prof = 164, query = "", collapsed = collapsed }, metaOf, function() end)
+    eq(#browsed, 2, "only the two collapsed headers are emitted")
+    eq(browsed[1].collapsed, true)
+    eq(browsed[2].collapsed, true)
+
+    -- With a query, matching recipes expand out of collapsed groups (including Not in your guild).
+    local found = ns.Data.List(recipes, { prof = 164, query = "axe", collapsed = collapsed }, metaOf, function() end)
+    eq(#found, 2, "header + matching recipe expanded")
+    eq(found[1].collapsed, false)
+    eq(found[2].name, "Steel Axe")
+
+    -- Empty or missing meta.name is flagged unresolved rather than rendering blank.
+    local unresolved = ns.Data.List(recipes, { prof = 164, query = "", collapsed = {} }, function() return { name = "" } end, function() end)
+    eq(unresolved[2].name, "Recipe 501")
+    eq(unresolved[2].unresolved, true)
+end)
+
 print(passed .. " passed, " .. failed .. " failed")
 if failed > 0 then
     os.exit(1)
