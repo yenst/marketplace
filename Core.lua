@@ -324,6 +324,15 @@ end
 
 function handlers.PLAYER_ENTERING_WORLD()
     fixRealm()
+    if ns.AH and ns.AH.HookScans then
+        ns.AH.HookScans()
+    end
+end
+
+function handlers.AUCTION_HOUSE_SHOW()
+    if ns.AH and ns.AH.HookScans then
+        ns.AH.HookScans()
+    end
 end
 
 function handlers.PLAYER_GUILD_UPDATE()

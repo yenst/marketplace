@@ -455,15 +455,47 @@ test("AH.Costs totals reagents and what you're missing", function()
     eq(c.lines[3].cost, nil, "no price, no cost")
 end)
 
-test("AH.AuctionPrice ignores vendor prices and AH.CraftYield parses yields", function()
-    local prev = _G.Auctionator
+test("AH.Price uses cheapest of AH/vendor, prefers fresher local scan, and AH.CraftYield parses yields", function()
+    local prev, prevDB, prevRealm, prevNow = _G.Auctionator, ns.db, _G.GetRealmName, ns.Now
+    local fakeNow = 1795260000
+    ns.Now = function() return fakeNow end
+    _G.GetRealmName = function() return "PriceRealm" end
+    ns.db = { ah = {
+        PriceRealm = {
+            -- Yesterday's guild scan for item 52 (Black Lotus) was 45g; today's local scan is 30g.
+            prices = { [52] = 450000 },
+            scannedAt = fakeNow - 86400,
+            by = "Dan",
+        },
+    } }
     _G.Auctionator = { API = { v1 = {
-        GetVendorPriceByItemID = function(_, id) return id == 50 and 100 or nil end,
-        GetAuctionPriceByItemID = function(_, id) return id == 50 and 50000 or nil end,
+        GetVendorPriceByItemID = function(_, id)
+            if id == 50 then return 100 end      -- cheap vendor mat (1s)
+            if id == 51 then return 500000 end   -- vendor-priced item (50g) cheaper on AH
+            if id == 52 then return 600000 end   -- Black Lotus style: vendor 60g, local AH 30g today
+            if id == 53 then return 0 end        -- zero vendor price ignored
+            return nil
+        end,
+        GetAuctionPriceByItemID = function(_, id)
+            if id == 50 then return 50000 end    -- overpriced on AH (5g)
+            if id == 51 then return 200000 end   -- cheaper on AH (20g)
+            if id == 52 then return 300000 end   -- fresher local AH (30g)
+            if id == 53 then return 1200 end
+            return nil
+        end,
+        GetAuctionAgeByItemID = function(_, id)
+            if id == 52 then return 0 end        -- scanned today locally
+            return nil
+        end,
     } } }
-    eq(ns.AH.Price(50), 100, "reagent price prefers vendor")
+    eq(ns.AH.Price(50), 100, "reagent price uses cheaper vendor mat over overpriced AH")
+    eq(ns.AH.Price(51), 200000, "reagent price uses lower AH price over higher vendor price")
     eq(ns.AH.AuctionPrice(50), 50000, "auction price ignores vendor")
-    _G.Auctionator = prev
+    eq(ns.AH.AuctionPrice(52), 300000, "today's local scan beats yesterday's guild snapshot even without localScannedAt")
+    eq(ns.AH.Price(52), 300000, "craft cost uses latest local AH price when lower than vendor")
+    eq(ns.AH.Age(52), 0, "age reflects fresher local scan")
+    eq(ns.AH.Price(53), 1200, "zero vendor price does not override AH price")
+    _G.Auctionator, ns.db, _G.GetRealmName, ns.Now = prev, prevDB, prevRealm, prevNow
     local y, label = ns.AH.CraftYield(nil, nil)
     eq(y, 1); eq(label, nil)
     y, label = ns.AH.CraftYield(3, nil)
@@ -945,6 +977,92 @@ test("Data.List auto-expands collapsed headers on search and merges duplicate pr
     local unresolved = ns.Data.List(recipes, { prof = 164, query = "", collapsed = {} }, function() return { name = "" } end, function() end)
     eq(unresolved[2].name, "Recipe 501")
     eq(unresolved[2].unresolved, true)
+end)
+
+test("AH.HookScans attaches late, tracks ProcessScan/SetPrice/ScanComplete/RegisterForDBUpdate", function()
+    local prevA, prevDB, prevRealm, prevHook, prevTimer, prevNow, prevChar =
+        _G.Auctionator, ns.db, _G.GetRealmName, _G.hooksecurefunc, _G.C_Timer, ns.Now, ns.char
+    local fakeNow = 1795260000
+    ns.Now = function() return fakeNow end
+    ns.char = { name = "Alice", rosterName = "Alice" }
+    _G.GetRealmName = function() return "HookRealm" end
+    ns.db = { ah = {} }
+    _G.hooksecurefunc = function(tbl, name, fn)
+        local orig = tbl[name]
+        tbl[name] = function(...)
+            orig(...)
+            fn(...)
+        end
+    end
+    local pending = {}
+    _G.C_Timer = { After = function(_, fn) pending[#pending + 1] = fn end }
+    local function flushTimers()
+        local batch = pending
+        pending = {}
+        for _, fn in ipairs(batch) do fn() end
+    end
+
+    -- No Auctionator yet: HookScans records callback and returns false.
+    _G.Auctionator = nil
+    local calls = {}
+    eq(ns.AH.HookScans(function(n, isFull) calls[#calls + 1] = { n = n, full = isFull } end), false)
+
+    -- Auctionator initializes later with ProcessScan, SetPrice, and IncrementalScan.Events.ScanComplete.
+    local listeners = {}
+    local rawDB = {}
+    local dbObj = {
+        db = rawDB,
+        ProcessScan = function() end,
+        SetPrice = function(self, key, price) self.db[key] = { m = price } end,
+    }
+    _G.Auctionator = {
+        Database = dbObj,
+        IncrementalScan = { Events = { ScanComplete = "INC_SCAN_COMPLETE" } },
+        EventBus = {
+            Register = function(_, listener, events)
+                for _, ev in ipairs(events) do listeners[ev] = listener end
+            end,
+        },
+    }
+    eq(ns.AH.HookScans(), true, "late retry attaches hooks cleanly")
+
+    -- ProcessScan followed by ScanComplete records timestamp once and cancels stale debounce timer.
+    local scanBatch = {}
+    for i = 1, 25 do scanBatch[tostring(i)] = { { price = 100 } } end
+    dbObj:ProcessScan(scanBatch)
+    listeners["INC_SCAN_COMPLETE"]:ReceiveEvent("INC_SCAN_COMPLETE")
+    flushTimers()
+    eq(#calls, 1, "ScanComplete cancels pending debounce so callback fires once")
+    eq(calls[1].n, 25)
+    eq(calls[1].full, true)
+    eq(ns.db.ah["HookRealm"].localScannedAt, fakeNow)
+    eq(ns.db.ah["HookRealm"].localBy, "Alice")
+
+    -- Single SetPrice update fires callback (isFull=false) and bumps version without overwriting scan stamp.
+    fakeNow = fakeNow + 600
+    local vBefore = ns.AH.Version()
+    dbObj:SetPrice("100", 555)
+    flushTimers()
+    eq(#calls, 2)
+    eq(calls[2].full, false)
+    assert(ns.AH.Version() > vBefore, "SetPrice bumps AH.Version()")
+    eq(ns.db.ah["HookRealm"].localScannedAt, fakeNow - 600, "single SetPrice keeps previous full scan stamp")
+
+    -- RegisterForDBUpdate fallback works even when Auctionator.Database is absent.
+    local dbUpdateCb
+    _G.Auctionator = {
+        API = { v1 = { RegisterForDBUpdate = function(_, cb) dbUpdateCb = cb end } },
+    }
+    -- Note: hookedDB is still the previous dbObj from above, so pass a fresh nil-DB call
+    -- only verifies RegisterForDBUpdate attaches and fires callback when invoked.
+    eq(ns.AH.HookScans(), true)
+    assert(dbUpdateCb ~= nil, "RegisterForDBUpdate callback registered")
+    dbUpdateCb()
+    flushTimers()
+    eq(#calls, 3, "RegisterForDBUpdate triggers scan callback")
+
+    _G.Auctionator, ns.db, _G.GetRealmName, _G.hooksecurefunc, _G.C_Timer, ns.Now, ns.char =
+        prevA, prevDB, prevRealm, prevHook, prevTimer, prevNow, prevChar
 end)
 
 print(passed .. " passed, " .. failed .. " failed")

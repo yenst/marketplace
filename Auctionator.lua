@@ -111,6 +111,10 @@ local function timeFromDay(day)
     return scanDay0() + day * DAY_SECONDS
 end
 
+function AH.TodayDay()
+    return dayFromTime(ns.Now())
+end
+
 local function auctionatorDBObject()
     local a = _G.Auctionator
     if type(a) == "table" and type(a.Database) == "table" then
@@ -281,6 +285,7 @@ end
 -- overwriting entries from a strictly newer local scan.
 -- Returns importedCount, skippedCount.
 local importing = false
+local ignoreUpdatesUntil = 0
 
 local function writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay)
     if importDay == todayDay and dbObj and type(dbObj.SetPrice) == "function" then
@@ -328,6 +333,9 @@ function AH.ImportToAuctionator(prices, scannedAt)
         end
     end)
     importing = false
+    if GetTime then
+        ignoreUpdatesUntil = GetTime() + 1
+    end
     if not ok then
         return 0, 0
     end
@@ -446,86 +454,160 @@ function AH.BestSnapshot()
     }
 end
 
--- Hooks Auctionator's scan pipeline so full scans record an exact timestamp
--- and refresh the UI. Safe no-op when Auctionator isn't loaded.
-local hooked = false
-function AH.HookScans(onScan)
-    if hooked then
-        return false
-    end
-    local dbObj = auctionatorDBObject()
-    if not (dbObj and type(dbObj.ProcessScan) == "function" and hooksecurefunc) then
-        return false
-    end
-    hooked = true
-    local burstCount, pending = 0, false
+-- Hooks Auctionator's scan pipeline so scans record an exact timestamp and
+-- refresh the UI. Safe to call repeatedly when Auctionator initializes late.
+local scanCallback
+local hookedDB, hookedAPI, hookedBus
+local processCount, setPriceCount, dbUpdateFired = 0, 0, false
+local burstGen = 0
 
-    local function countEntries(tbl)
-        local n = 0
-        for _ in pairs(tbl) do
-            n = n + 1
-        end
-        return n
+local function countEntries(tbl)
+    local n = 0
+    for _ in pairs(tbl) do
+        n = n + 1
     end
+    return n
+end
 
-    local function finishBurst(forceFull)
-        local n = burstCount
-        burstCount, pending = 0, false
-        local store = AH.Store(false)
-        local hadLocal = store and (store.localScannedAt or 0) > 0
-        local isFull = forceFull or n >= FULL_SCAN_MIN_ITEMS or (not hadLocal and n > 0)
-        if isFull then
-            local me = (ns.char and (ns.char.rosterName or ns.char.name)) or (UnitName and UnitName("player"))
-            AH.RecordLocalScan(ns.Now(), me)
-        else
-            AH.MarkDirty()
-        end
-        if onScan then
-            onScan(n, isFull)
-        end
+local function isImportNoise()
+    if importing then
+        return true
     end
+    return GetTime ~= nil and GetTime() < ignoreUpdatesUntil
+end
 
-    hooksecurefunc(dbObj, "ProcessScan", function(_, priceInfo)
-        if importing then
-            return
-        end
-        if type(priceInfo) == "table" then
-            burstCount = burstCount + countEntries(priceInfo)
-        else
-            burstCount = burstCount + 1
-        end
-        if not pending and C_Timer and C_Timer.After then
-            pending = true
-            C_Timer.After(SCAN_DEBOUNCE, function() finishBurst(false) end)
-        elseif not pending then
-            finishBurst(false)
-        end
-    end)
+local function finishScanBurst(forceFull)
+    burstGen = burstGen + 1
+    local n = math.max(processCount, setPriceCount)
+    local hadUpdate = dbUpdateFired
+    processCount, setPriceCount, dbUpdateFired = 0, 0, false
+    if not forceFull and n == 0 and not hadUpdate then
+        return
+    end
+    local store = AH.Store(false)
+    local hadLocal = store and (store.localScannedAt or 0) > 0
+    local uncountedFull = hadUpdate and n == 0 and hookedDB == nil
+    local isFull = forceFull or n >= FULL_SCAN_MIN_ITEMS or uncountedFull or (not hadLocal and (n > 0 or hadUpdate))
+    if isFull then
+        local me = (ns.char and (ns.char.rosterName or ns.char.name)) or (UnitName and UnitName("player"))
+        AH.RecordLocalScan(ns.Now(), me)
+    else
+        AH.MarkDirty()
+    end
+    if scanCallback then
+        scanCallback(n, isFull)
+    end
+end
 
-    -- Single-item updates can go through SetPrice directly on some Auctionator builds.
-    if type(dbObj.SetPrice) == "function" then
-        hooksecurefunc(dbObj, "SetPrice", function()
-            if not importing then
-                AH.MarkDirty()
+local function scheduleScanBurst()
+    burstGen = burstGen + 1
+    local gen = burstGen
+    if C_Timer and C_Timer.After then
+        C_Timer.After(SCAN_DEBOUNCE, function()
+            if gen == burstGen then
+                finishScanBurst(false)
             end
         end)
+    else
+        finishScanBurst(false)
     end
+end
 
-    -- Also listen for Auctionator's explicit FullScan completion event when available.
-    local a = _G.Auctionator
-    local bus = type(a) == "table" and a.EventBus
-    local fullEvents = type(a) == "table" and type(a.FullScan) == "table" and a.FullScan.Events
-    if type(bus) == "table" and type(bus.Register) == "function" and fullEvents and fullEvents.ScanComplete then
-        local listener = {
-            ReceiveEvent = function(_, eventName)
-                if eventName == fullEvents.ScanComplete and not importing then
-                    finishBurst(true)
-                end
-            end,
-        }
-        pcall(bus.Register, bus, listener, { fullEvents.ScanComplete })
+local function hookDatabaseMethods(dbObj)
+    if not (dbObj and hooksecurefunc) or hookedDB == dbObj then
+        return false
     end
-    return true
+    local attached = false
+    if type(dbObj.ProcessScan) == "function" then
+        attached = true
+        hooksecurefunc(dbObj, "ProcessScan", function(_, priceInfo)
+            if importing then
+                return
+            end
+            processCount = processCount + (type(priceInfo) == "table" and countEntries(priceInfo) or 1)
+            scheduleScanBurst()
+        end)
+    end
+    if type(dbObj.SetPrice) == "function" then
+        attached = true
+        hooksecurefunc(dbObj, "SetPrice", function()
+            if importing then
+                return
+            end
+            setPriceCount = setPriceCount + 1
+            scheduleScanBurst()
+        end)
+    end
+    if attached then
+        hookedDB = dbObj
+    end
+    return attached
+end
+
+local function collectScanEvents(a)
+    local list, set = {}, {}
+    for _, key in ipairs({ "FullScan", "IncrementalScan", "ReplicateScan" }) do
+        local mod = type(a) == "table" and type(a[key]) == "table" and a[key]
+        local ev = mod and type(mod.Events) == "table" and mod.Events.ScanComplete
+        if ev and not set[ev] then
+            set[ev] = true
+            list[#list + 1] = ev
+        end
+    end
+    return list, set
+end
+
+local function hookScanEventBus()
+    local a = _G.Auctionator
+    local bus = type(a) == "table" and type(a.EventBus) == "table" and a.EventBus
+    if not (bus and type(bus.Register) == "function") or hookedBus == bus then
+        return false
+    end
+    local events, eventSet = collectScanEvents(a)
+    if #events == 0 then
+        return false
+    end
+    local listener = {
+        ReceiveEvent = function(_, eventName)
+            if eventSet[eventName] and not importing then
+                finishScanBurst(true)
+            end
+        end,
+    }
+    if pcall(bus.Register, bus, listener, events) then
+        hookedBus = bus
+        return true
+    end
+    return false
+end
+
+local function hookDBUpdateAPI()
+    local v1 = api()
+    if not (v1 and type(v1.RegisterForDBUpdate) == "function") or hookedAPI == v1 then
+        return false
+    end
+    local ok = pcall(v1.RegisterForDBUpdate, CALLER, function()
+        if isImportNoise() then
+            return
+        end
+        dbUpdateFired = true
+        scheduleScanBurst()
+    end)
+    if ok then
+        hookedAPI = v1
+        return true
+    end
+    return false
+end
+
+function AH.HookScans(onScan)
+    if onScan then
+        scanCallback = onScan
+    end
+    local didDB = hookDatabaseMethods(auctionatorDBObject())
+    local didBus = hookScanEventBus()
+    local didAPI = hookDBUpdateAPI()
+    return didDB or didBus or didAPI or hookedDB ~= nil or hookedAPI ~= nil
 end
 
 -- Price lookup helpers ------------------------------------------------------
@@ -543,6 +625,26 @@ local function localScanStamp()
     return (store and store.localScannedAt) or 0
 end
 
+local function useGuildPrice(itemID, localPrice, guildPrice, guildAt)
+    if not guildPrice then
+        return false
+    end
+    if not localPrice then
+        return true
+    end
+    if guildAt <= localScanStamp() then
+        return false
+    end
+    local localAge = call("GetAuctionAgeByItemID", itemID)
+    if localAge and guildAt > 0 then
+        local guildAge = math.max(0, dayFromTime(ns.Now()) - dayFromTime(guildAt))
+        if localAge < guildAge then
+            return false
+        end
+    end
+    return true
+end
+
 -- Last auction house price in copper (ignoring vendor prices, so crafted
 -- items and limited-supply patterns reflect the auction house). Uses guild
 -- snapshot prices when newer than local or when Auctionator isn't installed.
@@ -552,19 +654,10 @@ function AH.AuctionPrice(itemID)
     end
     local localPrice = call("GetAuctionPriceByItemID", itemID)
     local guildPrice, guildAt = savedPriceFor(itemID)
-    if guildPrice and (not localPrice or guildAt > localScanStamp()) then
+    if useGuildPrice(itemID, localPrice, guildPrice, guildAt) then
         return guildPrice
     end
     return localPrice
-end
-
--- Unit price in copper for a reagent: vendor price when Auctionator knows it
--- (thread, flux, vials...), otherwise the last auction price.
-function AH.Price(itemID)
-    if not itemID then
-        return nil
-    end
-    return call("GetVendorPriceByItemID", itemID) or AH.AuctionPrice(itemID)
 end
 
 -- Vendor price from Auctionator if known.
@@ -573,6 +666,29 @@ function AH.VendorPrice(itemID)
         return nil
     end
     return call("GetVendorPriceByItemID", itemID)
+end
+
+-- Unit price in copper for a reagent: cheapest of the latest auction price
+-- and vendor price, so cheap vendor mats (thread, flux, vials) stay at vendor
+-- price while items cheaper on the AH (e.g. Black Lotus) use the AH price.
+function AH.Price(itemID)
+    if not itemID then
+        return nil
+    end
+    local auction = AH.AuctionPrice(itemID)
+    local vendor = AH.VendorPrice(itemID)
+    local hasAuction = auction and auction > 0
+    local hasVendor = vendor and vendor > 0
+    if hasAuction and hasVendor then
+        return math.min(auction, vendor)
+    end
+    if hasAuction then
+        return auction
+    end
+    if hasVendor then
+        return vendor
+    end
+    return nil
 end
 
 -- Craft yield (average count and display label, e.g. "x3" or "1-3") from a
@@ -607,7 +723,7 @@ function AH.Age(itemID)
     end
     local localAge = call("GetAuctionAgeByItemID", itemID)
     local guildPrice, guildAt = savedPriceFor(itemID)
-    if guildPrice and (not localAge or guildAt > localScanStamp()) and guildAt > 0 then
+    if guildPrice and guildAt > 0 and (not localAge or useGuildPrice(itemID, true, guildPrice, guildAt)) then
         return math.max(0, dayFromTime(ns.Now()) - dayFromTime(guildAt))
     end
     return localAge

@@ -25,6 +25,7 @@ local PRIME_BG_BATCH = 15
 local PRIME_BG_INTERVAL = 0.25
 local PRIME_COMBAT_WAIT = 1.0
 local REDRAW_DEBOUNCE = 0.25
+local AGE_REFRESH_SECONDS = 15
 local AUCTIONEER_ICON = "Interface\\Minimap\\Tracking\\Auctioneer"
 local AUCTIONATOR_LOGO = "Interface\\AddOns\\Auctionator\\Images\\Logo"
 
@@ -32,12 +33,13 @@ local root, callbacks
 local state = { query = "", classID = "all", sort = "price_desc", craftableOnly = false, offset = 0, selected = nil }
 local model = {
     snapshot = nil, entries = {}, byID = {}, items = {}, categories = {},
-    crafted = nil, namedCount = 0, version = nil, realm = nil, built = false, building = false,
+    crafted = nil, namedCount = 0, version = nil, realm = nil, builtDay = nil, built = false, building = false,
 }
 local loadQueue, loadIndex, loadGen = nil, 1, 0
 local buildGen = 0
 local requested = {}
 local redrawQueued = false
+local ageElapsed = 0
 
 -- Game item helpers ---------------------------------------------------------
 
@@ -555,7 +557,7 @@ local function buildDetail()
         local name = itemName(state.selected) or ("Item " .. state.selected)
         local listName = AH.ShoppingList(name, { { state.selected, 1 } }, itemName)
         if listName then
-            ns.Print('Added to Auctionator shopping list "' .. listName .. '".')
+            ns.Print('Added to shopping list "' .. listName .. '".')
         end
     end)
     root.shop:SetPoint("BOTTOMRIGHT", -12, 12)
@@ -567,14 +569,17 @@ local function buildDetail()
     logo:SetPoint("LEFT", 8, 0)
     logo:SetTexture(AUCTIONATOR_LOGO)
     W.Tooltip(root.shop, function(tip)
-        tip:AddLine("Auctionator shopping list")
-        tip:AddLine("Creates an exact-search shopping list for this item and runs it if the auction house is open.", 1, 1, 1, true)
+        tip:AddLine("Shopping list")
+        tip:AddLine("Creates an exact-search shopping list in Auctionator and runs it if the auction house is open.", 1, 1, 1, true)
     end)
 
     root.detailEmpty = W.Text(panel, 12, Theme.muted, "CENTER")
     root.detailEmpty:SetPoint("CENTER")
     root.detailEmpty:SetText("Select an item to inspect its price or jump to its recipe.")
 end
+
+-- Forward-declared so the footer, live age ticker, and time-sliced builder can redraw.
+local drawHeader, drawFooter, startBuild
 
 local function buildFooter()
     local line = W.Line(root, Theme.border)
@@ -584,18 +589,38 @@ local function buildFooter()
     root.footer = W.Text(root, 11, Theme.muted)
     root.footer:SetPoint("BOTTOMLEFT", 12, 8)
 
-    root.syncButton = W.Button(root, "Check Guild", 86, 18, function()
+    root.syncButton = W.Button(root, "Refresh", 64, 18, function()
+        if model.built then
+            drawHeader()
+            drawFooter()
+        end
         ns.AuctionSync.RequestNewer()
         AuctionTab.DrawSync()
     end)
     root.syncButton:SetPoint("BOTTOMRIGHT", -12, 4)
     W.Tooltip(root.syncButton, function(tip)
-        tip:AddLine("Check guild for newer Auctionator data")
-        tip:AddLine("Asks online guildmates if anyone has a more recent full Auctionator scan. Newer prices are saved in Marketplace and merged into Auctionator.", 1, 1, 1, true)
+        tip:AddLine("Refresh")
+        tip:AddLine("Asks the guild for auction prices newer than the ones you have.", 1, 1, 1, true)
     end)
 
     root.syncText = W.Text(root, 11, Theme.muted, "RIGHT")
     root.syncText:SetPoint("RIGHT", root.syncButton, "LEFT", -8, 0)
+end
+
+local function onTabUpdate(_, elapsed)
+    ageElapsed = ageElapsed + (elapsed or 0)
+    if ageElapsed < AGE_REFRESH_SECONDS then
+        return
+    end
+    ageElapsed = 0
+    if not model.built then
+        return
+    end
+    if model.builtDay ~= AH.TodayDay() then
+        startBuild()
+        return
+    end
+    drawHeader()
 end
 
 function AuctionTab.Build(parent, opts)
@@ -614,8 +639,10 @@ function AuctionTab.Build(parent, opts)
     buildList()
     buildDetail()
     buildFooter()
+    root:SetScript("OnUpdate", onTabUpdate)
     root:SetScript("OnHide", function()
         hideMenus()
+        ageElapsed = 0
         loadGen = loadGen + 1
         loadQueue = nil
     end)
@@ -694,10 +721,7 @@ local function buildCategories(seenClass)
     return cats
 end
 
--- Forward-declared so the time-sliced builder can finish by redrawing.
-local drawHeader, drawFooter
-
-local function commitBuild(snap, version, realm, entries, byID, seenClass, named)
+local function commitBuild(snap, version, realm, builtDay, entries, byID, seenClass, named)
     model.snapshot = snap
     model.entries = entries
     model.byID = byID
@@ -705,10 +729,12 @@ local function commitBuild(snap, version, realm, entries, byID, seenClass, named
     model.categories = buildCategories(seenClass)
     model.version = version
     model.realm = realm
+    model.builtDay = builtDay
     model.built = true
     model.building = false
     model.needsDraw = not (root and root:IsShown())
     if root and root:IsShown() then
+        ageElapsed = 0
         drawHeader()
         drawFooter()
         AuctionTab.ApplyFilters()
@@ -719,12 +745,12 @@ end
 
 -- Time-sliced entry builder: processes up to BUILD_BATCH items (or ~4ms) per
 -- frame so large 5k-10k Auctionator databases never hitch on first open.
-local function startBuild()
+startBuild = function()
     stopNameLoader()
     buildGen = buildGen + 1
     local gen = buildGen
     local snap = AH.BestSnapshot()
-    local version, realm = AH.Version(), AH.RealmKey()
+    local version, realm, builtDay = AH.Version(), AH.RealmKey(), AH.TodayDay()
     local crafted = craftedIndex()
     local entries, byID, seenClass = {}, {}, {}
     local named, cursor = 0, nil
@@ -732,6 +758,7 @@ local function startBuild()
     model.snapshot = snap
     model.version = version
     model.realm = realm
+    model.builtDay = builtDay
     model.built = false
     model.building = true
 
@@ -745,7 +772,7 @@ local function startBuild()
             local id, price = next(snap.prices, cursor)
             cursor = id
             if id == nil then
-                commitBuild(snap, version, realm, entries, byID, seenClass, named)
+                commitBuild(snap, version, realm, builtDay, entries, byID, seenClass, named)
                 return
             end
             local icon, classID = itemInstant(id)
@@ -854,7 +881,7 @@ end
 drawHeader = function()
     local snap = model.snapshot
     if not snap or snap.count == 0 then
-        root.headSummary:SetText("No auction prices yet — scan at the Auction House or click Check Guild.")
+        root.headSummary:SetText("No auction prices yet — scan at the Auction House or click Refresh.")
         return
     end
     local parts = { ns.Plural(snap.count, "item") }
@@ -913,8 +940,8 @@ function AuctionTab.DrawList()
         local snap = model.snapshot
         if not snap or snap.count == 0 then
             root.empty:SetText(AH.HasAuctionator()
-                and "No Auctionator scan data yet. Run a scan at the Auction House, or click Check Guild below."
-                or "Auctionator isn't installed and no guild scan has been synced yet. Click Check Guild below to fetch prices from a guildmate.")
+                and "No auction prices yet. Scan at the Auction House, or click Refresh below to check your guild."
+                or "No auction prices yet. Click Refresh below to fetch prices from your guild.")
         else
             root.empty:SetText("No items match your filter.")
         end
@@ -964,13 +991,13 @@ drawFooter = function()
     local snap = model.snapshot
     local src
     if snap and snap.hasLocal and snap.hasGuild then
-        src = "Auctionator + Guild sync"
+        src = "Local & guild prices"
     elseif snap and snap.hasLocal then
-        src = "Local Auctionator database"
+        src = "Local prices"
     elseif snap and snap.hasGuild then
-        src = AH.HasAuctionator() and "Guild sync (imported to Auctionator)" or "Guild sync (Auctionator not installed)"
+        src = "Guild prices"
     else
-        src = AH.HasAuctionator() and "Auctionator installed (no scan yet)" or "Auctionator not installed"
+        src = "No prices yet"
     end
     root.footer:SetText(src)
 end
@@ -981,7 +1008,7 @@ function AuctionTab.DrawSync()
     end
     local disabled = ns.db and ns.db.settings and ns.db.settings.ahSync == false
     if disabled then
-        root.syncText:SetText("Guild AH sync disabled in settings")
+        root.syncText:SetText("Price sync disabled in settings")
         root.syncButton:SetDisabled(true)
         return
     end
@@ -1067,15 +1094,19 @@ function AuctionTab.Refresh(force)
     if not (root and root:IsShown()) then
         return
     end
-    local version, realm = AH.Version(), AH.RealmKey()
-    if not force and model.version == version and model.realm == realm then
+    if AH.HookScans then
+        AH.HookScans()
+    end
+    ageElapsed = 0
+    local version, realm, today = AH.Version(), AH.RealmKey(), AH.TodayDay()
+    if not force and model.version == version and model.realm == realm and model.builtDay == today then
         if model.built then
             if model.needsDraw then
                 model.needsDraw = false
-                drawHeader()
-                drawFooter()
                 AuctionTab.ApplyFilters()
             end
+            drawHeader()
+            drawFooter()
             AuctionTab.DrawSync()
             if model.snapshot and model.namedCount < model.snapshot.count and not loadQueue then
                 startNameLoader()

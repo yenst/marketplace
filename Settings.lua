@@ -170,7 +170,7 @@ local function buildPanel()
 
     local subtitle = optionsFrame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     subtitle:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -4)
-    subtitle:SetText("Browse guild professions, recipes, and shared Auctionator prices.")
+    subtitle:SetText("Browse guild professions, recipes, and shared auction prices.")
     lastWidget = subtitle
 
     -- General ---------------------------------------------------------------
@@ -206,7 +206,7 @@ local function buildPanel()
         "Sync Debug Output",
         function() return settings().debug == true end,
         function(v) settings().debug = v end,
-        "Print recipe and Auctionator guild sync activity to chat.")
+        "Print recipe and auction sync activity to chat.")
 
     makeDropdown(
         "Default Recipe Sort",
@@ -221,8 +221,8 @@ local function buildPanel()
         end,
         "How recipes are sorted in the Professions tab (click to cycle).")
 
-    -- Auctionator & Price Sync ----------------------------------------------
-    makeSection("Auctionator & Guild Price Sync", -16)
+    -- Auction House & Price Sync --------------------------------------------
+    makeSection("Auction House & Price Sync", -16)
 
     makeCheckboxPair(
         "Show Auction House Tab",
@@ -234,7 +234,7 @@ local function buildPanel()
             end
         end,
         "Show the Auction House prices tab on the right side of the Marketplace window.",
-        "Guild Auctionator Sync",
+        "Guild Price Sync",
         function() return settings().ahSync ~= false end,
         function(v)
             settings().ahSync = v
@@ -245,7 +245,7 @@ local function buildPanel()
                 ns.AuctionTab.DrawSync()
             end
         end,
-        "Master toggle for sharing and receiving Auctionator price scans with your guild.")
+        "Master toggle for sharing and receiving auction price scans with your guild.")
 
     makeCheckboxPair(
         "Auto-Sync in Background",
@@ -256,7 +256,7 @@ local function buildPanel()
                 ns.AuctionSync.PassiveCheck(true)
             end
         end,
-        "Passively sync newer full Auctionator scans in the background with other guild Auctionator users (at login, periodically, and after scans) without needing the window open.",
+        "Passively sync newer auction scans in the background with guildmates (at login, periodically, and after scans) without needing the window open.",
         "Import into Auctionator",
         function() return settings().ahImport ~= false end,
         function(v) settings().ahImport = v end,

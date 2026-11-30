@@ -844,8 +844,8 @@ local function buildCostTiles(left)
         frame.stats[i] = tile
     end
     frame.shop = W.IconButton(left, 34, AUCTIONATOR_LOGO, "AH", function()
-        return "Auctionator shopping list",
-            "Adds the reagents you're missing, with exact names and amounts, as a list in Auctionator's Shopping tab. Searches them right away if the auction house is open."
+        return "Shopping list",
+            "Adds the reagents you're missing, with exact names and amounts, to Auctionator's Shopping tab. Searches them right away if the auction house is open."
     end, function()
         local cost = frame.cost
         local meta = state.selected and ns.Scanner.Meta(state.selected)
@@ -854,7 +854,7 @@ local function buildCostTiles(left)
         end
         local listName = ns.AH.ShoppingList(meta.name or "recipe", cost.missing, itemName)
         if listName then
-            ns.Print("Auctionator shopping list \"" .. listName .. "\" is ready: find it in the Shopping tab at the auction house.")
+            ns.Print('Shopping list "' .. listName .. '" is ready in the Shopping tab at the auction house.')
         end
     end)
 end
@@ -1034,7 +1034,7 @@ local function buildTabs()
         frame.tabs[i] = tab
     end
     frame.ahTab = W.IconButton(frame, TAB_SIZE, STAT_ICONS.sells, "AH", function()
-        return "Auction House", "Browse scanned Auctionator prices and check your guild for newer scans."
+        return "Auction House", "Browse scanned auction prices and refresh from your guild."
     end, function()
         state.view = "ah"
         hideMenus()
@@ -1225,7 +1225,7 @@ local function drawMatsStat(reagents, cost, muted)
         local suffix = cost.unknown > 0 and (muted .. " +?|r") or ""
         value = ns.AH.Money(cost.total) .. suffix
     end
-    local tip = unpricedNote(cost.unknown, "reagent") or "From Auctionator's last scan."
+    local tip = unpricedNote(cost.unknown, "reagent") or "From the last auction scan."
     setStat(frame.stats.mats, "Mats cost", value, "What the reagents cost", tip)
 end
 
@@ -1241,7 +1241,9 @@ local function drawShortStat(cost, muted)
     else
         value = Theme.Hex(Theme.bad) .. ns.Plural(#cost.missing, "reagent") .. "|r"
     end
-    local tip = "Counts your bags and bank. The button next to it makes an Auctionator shopping list of it."
+    local tip = ns.AH.HasAuctionator()
+        and "Counts your bags and bank. The button next to it creates a shopping list for them."
+        or "Counts your bags and bank."
     local missingNote = unpricedNote(cost.missingUnknown, "missing reagent")
     if missingNote then
         tip = tip .. "\n" .. missingNote

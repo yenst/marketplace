@@ -978,7 +978,40 @@ do
     assert(ahDB["7068"] and ahDB["7068"].m == 65000, "guild scan merged into Auctionator DB")
     assert(ahDB["2592"].m == 2200, "existing Auctionator item updated to newer guild price")
     assert(win.ah.rows[1].entry.id == 7068, "AH browser refreshed with the new highest-priced item")
-    assert(win.ah.syncText.text:find("Updated 3 prices from Dan"), "sync status reports imported count and sender")
+    assert(win.ah.syncText.text == "Updated 3 prices from Dan", "sync status reports imported count and sender cleanly: " .. tostring(win.ah.syncText.text))
+    assert(win.ah.syncButton.text.text == "Refresh", "AH bottom-right button is labeled Refresh")
+    assert(not win.ah.footer.text:lower():find("auctionator"), "AH footer avoids redundant Auctionator wording: " .. tostring(win.ah.footer.text))
+    assert(win.ah.headSummary.text:find("Updated just now by Dan"), "AH header shows fresh scan age: " .. tostring(win.ah.headSummary.text))
+
+    -- Relative "Updated ..." time text updates both on periodic OnUpdate ticks and on Refresh/reopen.
+    local origNow = ns.Now
+    ns.Now = function() return newerStamp + 180 end
+    win.ah:Fire("OnUpdate", 20)
+    assert(win.ah.headSummary.text:find("Updated 3m ago by Dan"), "OnUpdate advances relative scan age: " .. tostring(win.ah.headSummary.text))
+    ns.Now = function() return newerStamp + 7200 end
+    win:Hide()
+    win:Show()
+    assert(win.ah.headSummary.text:find("Updated 2h ago by Dan"), "reopening window refreshes relative scan age: " .. tostring(win.ah.headSummary.text))
+
+    -- Local Auctionator scan hook (late-attached) updates scan timestamp and header text.
+    hooksecurefunc = function(tbl, name, fn)
+        local orig = tbl[name]
+        tbl[name] = function(...) orig(...); fn(...) end
+    end
+    assert(ns.AH.HookScans(), "late HookScans attaches once Auctionator is available")
+    local scanItems = {}
+    for i = 1, 20 do scanItems[tostring(9000 + i)] = { { price = 1000 } } end
+    timers = {}
+    Auctionator.Database:ProcessScan(scanItems)
+    flush()
+    assert(win.ah.headSummary.text:find("Updated just now by Tester"), "local scan updates header timestamp and scanner: " .. tostring(win.ah.headSummary.text))
+    ns.Now = origNow
+    -- Clear localScannedAt so subsequent guild-sync assertions see Dan's snapshot as newest.
+    MarketplaceDB.ah["Mirage"].localScannedAt = nil
+    MarketplaceDB.ah["Mirage"].localBy = nil
+    ns.AH.MarkDirty()
+    ns.Window.Refresh()
+    flush()
 
     -- Reverse direction: Eve asks for newer AH data -> Tester offers and streams it on request.
     out = {}

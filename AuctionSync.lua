@@ -13,7 +13,7 @@ local _, ns = ...
 --   E:1:<hash>:<totalSeq>                end of stream (verified by count + hash)
 --
 -- Everything travels on GUILD, so any other online guildmate who is behind
--- also receives the snapshot passively when one person clicks Check Guild.
+-- also receives the snapshot passively when one person clicks Refresh.
 local AuctionSync = {}
 ns.AuctionSync = AuctionSync
 
@@ -732,8 +732,7 @@ function AuctionSync.StatusText()
         return "Nobody else with Marketplace is online"
     elseif phase == "updated" then
         local who = from and (" from " .. from) or ""
-        local extra = imported > 0 and " (+ Auctionator)" or ""
-        return string.format("Updated %s%s%s", ns.Plural(got, "price"), who, extra)
+        return string.format("Updated %s%s", ns.Plural(got, "price"), who)
     elseif phase == "failed" then
         return "Transfer interrupted; try again"
     end

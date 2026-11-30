@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.15
+
+- Auction House timestamps & scan updates: fixed the "Updated …" age text freezing over time by refreshing it live while open and on reopen/tab switch, handling day rollovers (`Today` → `1d ago`), and hardening scan hooks (late attach on `PLAYER_ENTERING_WORLD`/`AUCTION_HOUSE_SHOW`, `IncrementalScan`/`ReplicateScan` completion events, `SetPrice`, and `RegisterForDBUpdate`).
+- Auction House bottom bar & copy: renamed **Check Guild** to **Refresh** to match the Professions tab, simplified the bottom bar and status text, and removed redundant Auctionator wording across tooltips, empty states, and settings.
+- Craft reagent pricing: craft cost calculations now use the cheaper of the latest Auction House price and vendor price (so items cheaper on the AH, like Black Lotus, use the AH price while cheap vendor mats stay at vendor price) and prefer a strictly fresher local scan over an older guild snapshot.
+
 ## 0.1.14
 
 - Passive background Auctionator sync: Auctionator users now automatically sync newer full scans with each other in the background (after login, every 15 minutes, and after local full scans) without needing the window open.
