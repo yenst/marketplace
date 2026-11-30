@@ -35,7 +35,7 @@ local STAT_ICONS = {
 }
 
 local frame
-local state = { prof = "all", query = "", onlineOnly = false, sort = "name", collapsed = { [Data.NOBODY] = true }, selected = nil, offset = 0, crafterOffset = 0 }
+local state = { view = "professions", prof = "all", query = "", onlineOnly = false, sort = "name", collapsed = { [Data.NOBODY] = true }, selected = nil, offset = 0, crafterOffset = 0 }
 local model = { recipes = {}, professions = {}, tabs = {}, crafters = {}, items = {}, rosterSize = 0 }
 
 -- Game data helpers ---------------------------------------------------------
@@ -405,6 +405,9 @@ local function hideMenus()
     end
     if frame.sortMenu then
         frame.sortMenu:Hide()
+    end
+    if ns.AuctionTab then
+        ns.AuctionTab.HideMenus()
     end
 end
 
@@ -1003,11 +1006,26 @@ local function buildFooter()
     frame.syncText:SetPoint("RIGHT", frame.refresh, "LEFT", -8, 0)
 end
 
+local function selectRecipeFromAH(recipeID)
+    state.view = "professions"
+    state.prof = "all"
+    state.query = ""
+    state.member = nil
+    state.onlineOnly = false
+    state.selected = recipeID
+    state.offset = 0
+    state.crafterOffset = 0
+    if frame and frame.search then
+        frame.search:SetText("")
+    end
+    Window.Refresh()
+end
+
 local function buildTabs()
     frame.tabs = {}
     for i = 1, MAX_TABS do
-        local tab = W.IconButton(frame.browse, TAB_SIZE, nil, "?", nil, function(self)
-            state.prof, state.offset, state.selected = self.prof, 0, nil
+        local tab = W.IconButton(frame, TAB_SIZE, nil, "?", nil, function(self)
+            state.view, state.prof, state.offset, state.selected = "professions", self.prof, 0, nil
             hideMenus()
             Window.Refresh()
         end)
@@ -1015,6 +1033,13 @@ local function buildTabs()
         tab:Hide()
         frame.tabs[i] = tab
     end
+    frame.ahTab = W.IconButton(frame, TAB_SIZE, STAT_ICONS.sells, "AH", function()
+        return "Auction House", "Browse scanned Auctionator prices and check your guild for newer scans."
+    end, function()
+        state.view = "ah"
+        hideMenus()
+        Window.Refresh()
+    end)
 end
 
 local function build()
@@ -1040,6 +1065,10 @@ local function build()
     buildList()
     buildDetail()
     buildFooter()
+    frame.ah = ns.AuctionTab.Build(frame, {
+        onSelectRecipe = selectRecipeFromAH,
+        onModifiedItemClick = modifiedItemClick,
+    })
     buildTabs()
     frame:SetScript("OnShow", function()
         ns.Sync.RequestRoster()
@@ -1059,14 +1088,21 @@ local function drawTabs()
     if state.prof ~= "all" and not byId[state.prof] then
         state.prof = "all"
     end
+    local shown = 0
     for i, tab in ipairs(frame.tabs) do
         local e = entries[i]
         tab:SetShown(e ~= nil)
         if e then
+            shown = i
             tab.prof, tab.title = e.prof, e.label
             tab:SetIcon(e.texture, e.label:sub(1, 2))
-            tab:SetSelected(state.prof == e.prof)
+            tab:SetSelected(state.view == "professions" and state.prof == e.prof)
         end
+    end
+    if frame.ahTab then
+        frame.ahTab:ClearAllPoints()
+        frame.ahTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", -1, -48 - shown * (TAB_SIZE + 4) - 16)
+        frame.ahTab:SetSelected(state.view == "ah")
     end
 end
 
@@ -1253,7 +1289,7 @@ local function drawCosts(recipe, meta, reagents, cost)
     for _, tile in ipairs(frame.stats) do
         tile:SetShown(ah)
     end
-    frame.shop:SetShown(ah and #cost.missing > 0)
+    frame.shop:SetShown(ns.AH.HasAuctionator() and #cost.missing > 0)
     if not ah then
         return
     end
@@ -1539,6 +1575,15 @@ function Window.Refresh()
     end
     gather()
     drawTabs()
+    local isAH = state.view == "ah"
+    frame.browse:SetShown(not isAH)
+    if frame.ah then
+        frame.ah:SetShown(isAH)
+    end
+    if isAH then
+        ns.AuctionTab.Refresh()
+        return
+    end
     state.favorites = ns.db.favorites
     state.memberName = nil
     for _, c in ipairs(model.crafters) do
@@ -1570,14 +1615,21 @@ end
 -- Item names and icons load lazily; redraw once a burst of them arrived,
 -- without re-reading the guild roster or rebuilding the recipe index.
 local redrawQueued = false
-function Window.ItemDataArrived()
-    if redrawQueued or not frame or not frame:IsShown() then
+function Window.ItemDataArrived(itemID, success)
+    if not frame or not frame:IsShown() then
+        return
+    end
+    if state.view == "ah" then
+        ns.AuctionTab.OnItemLoaded(itemID, success)
+        return
+    end
+    if redrawQueued then
         return
     end
     redrawQueued = true
     C_Timer.After(0.3, function()
         redrawQueued = false
-        if not frame or not frame:IsShown() then
+        if not frame or not frame:IsShown() or state.view == "ah" then
             return
         end
         if (state.query or "") ~= "" then
@@ -1587,6 +1639,18 @@ function Window.ItemDataArrived()
         Window.DrawList()
         Window.DrawDetail()
     end)
+end
+
+function Window.ShowAuctions()
+    if not frame then
+        build()
+    end
+    state.view = "ah"
+    frame:Show()
+    Window.Refresh()
+    if frame.Raise then
+        frame:Raise()
+    end
 end
 
 function Window.Show()

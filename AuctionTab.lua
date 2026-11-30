@@ -1,0 +1,1090 @@
+local _, ns = ...
+
+local Theme, W, AH, Data = ns.Theme, ns.W, ns.AH, ns.Data
+
+-- Auction House browser view inside the Marketplace window: search, filter,
+-- and sort scanned Auctionator prices on the go, jump to craftable recipes,
+-- and ask the guild for a newer full scan.
+local AuctionTab = {}
+ns.AuctionTab = AuctionTab
+
+local PAD = 14
+local LIST_TOP = 132
+local LIST_HEADER_HEIGHT = 20
+local ROW_HEIGHT, ROWS = 22, 18
+local LIST_HEIGHT = LIST_HEADER_HEIGHT + ROWS * ROW_HEIGHT + 6
+local DETAIL_TOP = LIST_TOP + LIST_HEIGHT + 12
+local DETAIL_HEIGHT = 80
+local SEARCH_WIDTH = 284
+local DROPDOWN_WIDTH = 156
+local CRAFTABLE_WIDTH = 104
+local MENU_ROWS = 12
+local BUILD_BATCH = 400
+local BUILD_BUDGET_MS = 4
+local PRIME_BG_BATCH = 15
+local PRIME_BG_INTERVAL = 0.25
+local PRIME_COMBAT_WAIT = 1.0
+local REDRAW_DEBOUNCE = 0.25
+local AUCTIONEER_ICON = "Interface\\Minimap\\Tracking\\Auctioneer"
+local AUCTIONATOR_LOGO = "Interface\\AddOns\\Auctionator\\Images\\Logo"
+
+local root, callbacks
+local state = { query = "", classID = "all", sort = "price_desc", craftableOnly = false, offset = 0, selected = nil }
+local model = {
+    snapshot = nil, entries = {}, byID = {}, items = {}, categories = {},
+    crafted = nil, namedCount = 0, version = nil, realm = nil, built = false, building = false,
+}
+local loadQueue, loadIndex, loadGen = nil, 1, 0
+local buildGen = 0
+local requested = {}
+local redrawQueued = false
+
+-- Game item helpers ---------------------------------------------------------
+
+local function liveItemName(id)
+    if C_Item and C_Item.GetItemNameByID then
+        local name = C_Item.GetItemNameByID(id)
+        if name then
+            return name
+        end
+    end
+    return GetItemInfo and (GetItemInfo(id))
+end
+
+local function liveItemQuality(id)
+    if C_Item and C_Item.GetItemQualityByID then
+        local q = C_Item.GetItemQualityByID(id)
+        if q then
+            return q
+        end
+    end
+    return GetItemInfo and select(3, GetItemInfo(id))
+end
+
+local function readCachedItem(id)
+    local cache = ns.db and ns.db.itemNames
+    local raw = cache and cache[id]
+    if type(raw) ~= "string" then
+        return nil, nil
+    end
+    local qStr, name = raw:match("^(%d+):(.+)$")
+    if name then
+        return name, tonumber(qStr)
+    end
+    return raw, 1
+end
+
+local function saveCachedItem(id, name, quality)
+    local cache = ns.db and ns.db.itemNames
+    if cache and name and name ~= "" then
+        cache[id] = tostring(quality or 1) .. ":" .. name
+    end
+end
+
+-- Returns (name, quality, fromLive): checks live WoW cache first and persists
+-- it so future logins have instant AH search without waiting for server loads.
+local function resolveItem(id)
+    local name = liveItemName(id)
+    if name then
+        local q = liveItemQuality(id) or 1
+        saveCachedItem(id, name, q)
+        return name, q, true
+    end
+    local cachedName, cachedQ = readCachedItem(id)
+    if cachedName then
+        return cachedName, cachedQ, false
+    end
+    return nil, nil, false
+end
+
+local function itemName(id)
+    local name = resolveItem(id)
+    return name
+end
+
+local function itemInstant(id)
+    local fn = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+    if not fn then
+        return nil, nil
+    end
+    local _, _, _, _, icon, classID = fn(id)
+    return icon, classID
+end
+
+local function itemClassName(classID)
+    if not classID then
+        return ""
+    end
+    if C_Item and C_Item.GetItemClassInfo then
+        return C_Item.GetItemClassInfo(classID) or ("Category " .. classID)
+    end
+    if GetItemClassInfo then
+        return GetItemClassInfo(classID) or ("Category " .. classID)
+    end
+    return "Category " .. classID
+end
+
+local function requestItemLoad(id)
+    if requested[id] then
+        return false
+    end
+    requested[id] = true
+    if C_Item and C_Item.RequestLoadItemDataByID then
+        C_Item.RequestLoadItemDataByID(id)
+    elseif Item and Item.CreateFromItemID then
+        Item:CreateFromItemID(id)
+    elseif GetItemInfo then
+        GetItemInfo(id)
+    end
+    return true
+end
+
+local function craftedIndex()
+    if not model.crafted then
+        model.crafted = Data.CraftedIndex(ns.RecipeDB)
+    end
+    return model.crafted
+end
+
+-- Shared small UI helpers ---------------------------------------------------
+
+local function hoverTexture(frame)
+    local tex = frame:CreateTexture(nil, "BACKGROUND")
+    tex:SetAllPoints()
+    tex:SetColorTexture(1, 1, 1, 0.05)
+    tex:Hide()
+    return tex
+end
+
+local function iconTile(parent, size)
+    local tile = W.Panel(parent, Theme.bgRaised)
+    tile:SetSize(size, size)
+    tile.icon = tile:CreateTexture(nil, "ARTWORK")
+    tile.icon:SetPoint("TOPLEFT", 2, -2)
+    tile.icon:SetPoint("BOTTOMRIGHT", -2, 2)
+    tile.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    return tile
+end
+
+local function dropdownButton(parent, label, width, onClick)
+    local button = W.Button(parent, label, width, 24, onClick)
+    button.text:ClearAllPoints()
+    button.text:SetPoint("LEFT", 10, 0)
+    button.text:SetPoint("RIGHT", -22, 0)
+    button.text:SetJustifyH("LEFT")
+    local arrow = button:CreateTexture(nil, "ARTWORK")
+    arrow:SetSize(14, 14)
+    arrow:SetPoint("RIGHT", -6, 0)
+    arrow:SetTexture("Interface\\Buttons\\Arrow-Down-Up")
+    return button
+end
+
+local function hideMenus()
+    if not root then
+        return
+    end
+    if root.catMenu then root.catMenu:Hide() end
+    if root.sortMenu then root.sortMenu:Hide() end
+end
+
+function AuctionTab.HideMenus()
+    hideMenus()
+end
+
+-- Building ------------------------------------------------------------------
+
+local function buildHeader()
+    local tile = iconTile(root, 44)
+    tile:SetPoint("TOPLEFT", PAD, -42)
+    tile.icon:SetTexture(AUCTIONEER_ICON)
+
+    root.headTitle = W.Text(root, 15)
+    root.headTitle:SetPoint("TOPLEFT", tile, "TOPRIGHT", 12, -2)
+    root.headTitle:SetText("Auction House")
+
+    root.headSummary = W.Text(root, 11, Theme.muted)
+    root.headSummary:SetPoint("BOTTOMLEFT", tile, "BOTTOMRIGHT", 12, 2)
+    root.headSummary:SetPoint("RIGHT", root, "RIGHT", -PAD, 0)
+
+    local line = W.Line(root)
+    line:SetPoint("TOPLEFT", PAD, -94)
+    line:SetPoint("TOPRIGHT", -PAD, -94)
+end
+
+local function setCategory(classID)
+    state.classID, state.offset, state.selected = classID, 0, nil
+    hideMenus()
+    AuctionTab.ApplyFilters()
+end
+
+local function setSort(sortID)
+    if not AH.SortInfo(sortID) then
+        return
+    end
+    state.sort, state.offset = sortID, 0
+    if ns.db and ns.db.settings then
+        ns.db.settings.ahSort = sortID
+    end
+    hideMenus()
+    AuctionTab.ApplyFilters()
+end
+
+local function buildCategoryMenu()
+    local menu = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    menu:SetSize(190, MENU_ROWS * 20 + 8)
+    menu:SetFrameStrata("FULLSCREEN_DIALOG")
+    menu:EnableMouse(true)
+    menu:EnableMouseWheel(true)
+    menu:Hide()
+    menu.offset = 0
+    menu:SetScript("OnMouseWheel", function(self, delta)
+        self.offset = math.max(0, math.min(math.max(0, #(self.entries or {}) - MENU_ROWS), self.offset - delta * 3))
+        AuctionTab.DrawCategoryMenu()
+    end)
+    menu.scroll = W.ScrollBar(menu, function(offset)
+        menu.offset = offset
+        AuctionTab.DrawCategoryMenu()
+    end)
+    menu.scroll:SetPoint("TOPRIGHT", -3, -4)
+    menu.scroll:SetPoint("BOTTOMRIGHT", -3, 4)
+
+    menu.rows = {}
+    for i = 1, MENU_ROWS do
+        local row = CreateFrame("Button", nil, menu)
+        row:SetHeight(20)
+        row:SetPoint("TOPLEFT", 4, -4 - (i - 1) * 20)
+        row:SetPoint("TOPRIGHT", -12, -4 - (i - 1) * 20)
+        row.hover = hoverTexture(row)
+        row.label = W.Text(row, 11)
+        row.label:SetPoint("LEFT", 6, 0)
+        row.label:SetPoint("RIGHT", -6, 0)
+        row:SetScript("OnEnter", function(self) self.hover:Show() end)
+        row:SetScript("OnLeave", function(self) self.hover:Hide() end)
+        row:SetScript("OnClick", function(self)
+            if self.entry then
+                setCategory(self.entry.id)
+            end
+        end)
+        menu.rows[i] = row
+    end
+    root.catMenu = menu
+end
+
+local function buildSortMenu()
+    local menu = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    menu:SetSize(168, #AH.SORTS * 20 + 8)
+    menu:SetFrameStrata("FULLSCREEN_DIALOG")
+    menu:EnableMouse(true)
+    menu:Hide()
+    menu.rows = {}
+    for i, info in ipairs(AH.SORTS) do
+        local row = CreateFrame("Button", nil, menu)
+        row:SetHeight(20)
+        row:SetPoint("TOPLEFT", 4, -4 - (i - 1) * 20)
+        row:SetPoint("TOPRIGHT", -4, -4 - (i - 1) * 20)
+        row.hover = hoverTexture(row)
+        row.label = W.Text(row, 11)
+        row.label:SetPoint("LEFT", 8, 0)
+        row.label:SetPoint("RIGHT", -8, 0)
+        row.label:SetText(info.label)
+        row.sortID = info.id
+        row:SetScript("OnEnter", function(self) self.hover:Show() end)
+        row:SetScript("OnLeave", function(self) self.hover:Hide() end)
+        row:SetScript("OnClick", function(self) setSort(self.sortID) end)
+        menu.rows[i] = row
+    end
+    root.sortMenu = menu
+end
+
+local function buildFilters()
+    local searchToken
+    root.search = W.SearchBox(root, SEARCH_WIDTH, "Search items or item IDs", function(text)
+        state.query, state.offset, state.selected = text, 0, nil
+        local token = {}
+        searchToken = token
+        C_Timer.After(0.2, function()
+            if searchToken == token then
+                AuctionTab.ApplyFilters()
+            end
+        end)
+    end)
+    root.search:SetPoint("TOPLEFT", PAD, -102)
+    root.search:HookScript("OnEditFocusGained", hideMenus)
+
+    root.category = dropdownButton(root, "All categories", DROPDOWN_WIDTH, function()
+        local show = not root.catMenu:IsShown()
+        hideMenus()
+        if show then
+            root.catMenu.offset = 0
+            root.catMenu:ClearAllPoints()
+            root.catMenu:SetPoint("TOPLEFT", root.category, "BOTTOMLEFT", 0, -2)
+            AuctionTab.DrawCategoryMenu()
+            root.catMenu:Show()
+        end
+    end)
+    root.category:SetPoint("LEFT", root.search, "RIGHT", 8, 0)
+    buildCategoryMenu()
+
+    root.sort = dropdownButton(root, "Sort: Price (high)", DROPDOWN_WIDTH, function()
+        local show = not root.sortMenu:IsShown()
+        hideMenus()
+        if show then
+            root.sortMenu:ClearAllPoints()
+            root.sortMenu:SetPoint("TOPLEFT", root.sort, "BOTTOMLEFT", 0, -2)
+            AuctionTab.DrawSortMenu()
+            root.sortMenu:Show()
+        end
+    end)
+    root.sort:SetPoint("LEFT", root.category, "RIGHT", 8, 0)
+    buildSortMenu()
+
+    local craftable = W.Toggle(root, "Craftable", function() return state.craftableOnly end, function(v)
+        state.craftableOnly, state.offset, state.selected = v, 0, nil
+        hideMenus()
+        AuctionTab.ApplyFilters()
+    end)
+    craftable:SetWidth(CRAFTABLE_WIDTH)
+    craftable:SetPoint("LEFT", root.sort, "RIGHT", 14, 0)
+    root.craftableToggle = craftable
+end
+
+local function drawListHeader()
+    if not (root and root.colItem and root.colAge and root.colPrice) then
+        return
+    end
+    local priceSorted = state.sort == "price_desc" or state.sort == "price_asc"
+    root.colItem.label:SetTextColor(unpack(state.sort == "name" and Theme.accent or Theme.muted))
+    root.colAge.label:SetTextColor(unpack(state.sort == "age" and Theme.accent or Theme.muted))
+    root.colPrice.label:SetTextColor(unpack(priceSorted and Theme.accent or Theme.muted))
+end
+
+local function columnHeaderButton(parent, label, width, justify, onClick)
+    local button = CreateFrame("Button", nil, parent)
+    button:SetWidth(width)
+    button.label = W.Text(button, 11, Theme.muted, justify)
+    button.label:SetAllPoints()
+    button.label:SetText(label)
+    button:SetScript("OnEnter", function(self) self.label:SetTextColor(unpack(Theme.text)) end)
+    button:SetScript("OnLeave", drawListHeader)
+    button:SetScript("OnClick", onClick)
+    return button
+end
+
+local function buildListHeader(list)
+    local header = CreateFrame("Frame", nil, list)
+    header:SetPoint("TOPLEFT", 1, -1)
+    header:SetPoint("TOPRIGHT", -1, -1)
+    header:SetHeight(LIST_HEADER_HEIGHT)
+    local bg = header:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    bg:SetColorTexture(1, 1, 1, 0.03)
+    local line = W.Line(header)
+    line:SetPoint("BOTTOMLEFT")
+    line:SetPoint("BOTTOMRIGHT")
+
+    root.colItem = columnHeaderButton(header, "Item", 120, "LEFT", function()
+        setSort("name")
+    end)
+    root.colItem:SetPoint("TOPLEFT", 28, 0)
+    root.colItem:SetPoint("BOTTOMLEFT", 28, 0)
+
+    root.colPrice = columnHeaderButton(header, "Price", 100, "RIGHT", function()
+        setSort(state.sort == "price_desc" and "price_asc" or "price_desc")
+    end)
+    root.colPrice:SetPoint("TOPRIGHT", -19, 0)
+    root.colPrice:SetPoint("BOTTOMRIGHT", -19, 0)
+
+    root.colAge = columnHeaderButton(header, "Seen", 64, "RIGHT", function()
+        setSort("age")
+    end)
+    root.colAge:SetPoint("TOPRIGHT", root.colPrice, "TOPLEFT", -12, 0)
+    root.colAge:SetPoint("BOTTOMRIGHT", root.colPrice, "BOTTOMLEFT", -12, 0)
+
+    local catLabel = W.Text(header, 11, Theme.muted, "LEFT")
+    catLabel:SetWidth(120)
+    catLabel:SetPoint("TOPRIGHT", root.colAge, "TOPLEFT", -12, 0)
+    catLabel:SetPoint("BOTTOMRIGHT", root.colAge, "BOTTOMLEFT", -12, 0)
+    catLabel:SetText("Category")
+end
+
+local function buildListRow(list, index)
+    local row = CreateFrame("Button", nil, list)
+    row:SetHeight(ROW_HEIGHT)
+    row:SetPoint("TOPLEFT", 3, -LIST_HEADER_HEIGHT - 3 - (index - 1) * ROW_HEIGHT)
+    row:SetPoint("TOPRIGHT", -12, -LIST_HEADER_HEIGHT - 3 - (index - 1) * ROW_HEIGHT)
+    row.hover = hoverTexture(row)
+    row.selectedBg = row:CreateTexture(nil, "BACKGROUND")
+    row.selectedBg:SetAllPoints()
+    row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
+
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(16, 16)
+    row.icon:SetPoint("LEFT", 6, 0)
+    row.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    row.price = W.Text(row, 11, Theme.text, "RIGHT")
+    row.price:SetWidth(100)
+    row.price:SetPoint("RIGHT", -8, 0)
+
+    row.age = W.Text(row, 11, Theme.muted, "RIGHT")
+    row.age:SetWidth(64)
+    row.age:SetPoint("RIGHT", row.price, "LEFT", -12, 0)
+
+    row.category = W.Text(row, 11, Theme.muted, "LEFT")
+    row.category:SetWidth(120)
+    row.category:SetPoint("RIGHT", row.age, "LEFT", -12, 0)
+
+    row.name = W.Text(row, 12, Theme.text, "LEFT")
+    row.name:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+    row.name:SetPoint("RIGHT", row.category, "LEFT", -8, 0)
+
+    row:SetScript("OnEnter", function(self)
+        self.hover:Show()
+        if self.entry then
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetItemByID(self.entry.id)
+            GameTooltip:Show()
+        end
+    end)
+    row:SetScript("OnLeave", function(self)
+        self.hover:Hide()
+        GameTooltip:Hide()
+    end)
+    row:SetScript("OnClick", function(self)
+        hideMenus()
+        if not self.entry then
+            return
+        end
+        if IsModifiedClick and (IsModifiedClick("CHATLINK") or IsModifiedClick("DRESSUP")) then
+            if callbacks and callbacks.onModifiedItemClick then
+                callbacks.onModifiedItemClick(self.entry.id)
+            end
+            return
+        end
+        state.selected = self.entry.id
+        AuctionTab.DrawList()
+        AuctionTab.DrawDetail()
+    end)
+    return row
+end
+
+local function buildList()
+    local list = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    list:SetPoint("TOPLEFT", PAD, -LIST_TOP)
+    list:SetPoint("TOPRIGHT", -PAD, -LIST_TOP)
+    list:SetHeight(LIST_HEIGHT)
+    list:EnableMouseWheel(true)
+    list:SetScript("OnMouseWheel", function(_, delta)
+        state.offset = math.max(0, math.min(math.max(0, #model.items - ROWS), state.offset - delta * 3))
+        AuctionTab.DrawList()
+    end)
+    root.list = list
+    buildListHeader(list)
+
+    root.listScroll = W.ScrollBar(list, function(offset)
+        state.offset = offset
+        AuctionTab.DrawList()
+    end)
+    root.listScroll:SetPoint("TOPRIGHT", -3, -(LIST_HEADER_HEIGHT + 3))
+    root.listScroll:SetPoint("BOTTOMRIGHT", -3, 3)
+
+    root.empty = W.Text(list, 12, Theme.muted, "CENTER")
+    root.empty:SetPoint("CENTER", 0, -LIST_HEADER_HEIGHT / 2)
+    root.empty:SetWidth(520)
+    root.empty:SetWordWrap(true)
+
+    root.rows = {}
+    for i = 1, ROWS do
+        root.rows[i] = buildListRow(list, i)
+    end
+end
+
+local function buildDetail()
+    local panel = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    panel:SetPoint("TOPLEFT", PAD, -DETAIL_TOP)
+    panel:SetPoint("TOPRIGHT", -PAD, -DETAIL_TOP)
+    panel:SetHeight(DETAIL_HEIGHT)
+    root.detail = panel
+
+    local tile = iconTile(panel, 44)
+    tile:SetPoint("LEFT", 12, 0)
+    tile:EnableMouse(true)
+    tile:SetScript("OnEnter", function(self)
+        if state.selected then
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetItemByID(state.selected)
+            GameTooltip:Show()
+        end
+    end)
+    tile:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    tile:SetScript("OnMouseUp", function()
+        if state.selected and callbacks and callbacks.onModifiedItemClick then
+            callbacks.onModifiedItemClick(state.selected)
+        end
+    end)
+    root.detailTile = tile
+    root.detailIcon = tile.icon
+
+    root.detailName = W.Text(panel, 14)
+    root.detailName:SetPoint("TOPLEFT", tile, "TOPRIGHT", 12, -2)
+    root.detailName:SetPoint("RIGHT", panel, "RIGHT", -240, 0)
+
+    root.detailMeta = W.Text(panel, 11, Theme.muted)
+    root.detailMeta:SetPoint("TOPLEFT", root.detailName, "BOTTOMLEFT", 0, -4)
+    root.detailMeta:SetPoint("RIGHT", panel, "RIGHT", -240, 0)
+
+    root.detailPrice = W.Text(panel, 12, Theme.text)
+    root.detailPrice:SetPoint("TOPLEFT", root.detailMeta, "BOTTOMLEFT", 0, -4)
+    root.detailPrice:SetPoint("RIGHT", panel, "RIGHT", -240, 0)
+
+    -- Jump straight to the crafting recipe when the item is craftable.
+    root.viewRecipe = W.Button(panel, "View Recipe", 104, 24, function()
+        local ids = state.selected and craftedIndex()[state.selected]
+        if ids and ids[1] and callbacks and callbacks.onSelectRecipe then
+            callbacks.onSelectRecipe(ids[1])
+        end
+    end)
+    root.viewRecipe:SetPoint("TOPRIGHT", -12, -12)
+    root.viewRecipe:Hide()
+
+    -- Add selected item to an Auctionator shopping list.
+    root.shop = W.Button(panel, "Shopping List", 126, 24, function()
+        if not state.selected then
+            return
+        end
+        local name = itemName(state.selected) or ("Item " .. state.selected)
+        local listName = AH.ShoppingList(name, { { state.selected, 1 } }, itemName)
+        if listName then
+            ns.Print('Added to Auctionator shopping list "' .. listName .. '".')
+        end
+    end)
+    root.shop:SetPoint("BOTTOMRIGHT", -12, 12)
+    root.shop.text:ClearAllPoints()
+    root.shop.text:SetPoint("LEFT", 26, 0)
+    root.shop.text:SetPoint("RIGHT", -8, 0)
+    local logo = root.shop:CreateTexture(nil, "ARTWORK")
+    logo:SetSize(14, 14)
+    logo:SetPoint("LEFT", 8, 0)
+    logo:SetTexture(AUCTIONATOR_LOGO)
+    W.Tooltip(root.shop, function(tip)
+        tip:AddLine("Auctionator shopping list")
+        tip:AddLine("Creates an exact-search shopping list for this item and runs it if the auction house is open.", 1, 1, 1, true)
+    end)
+
+    root.detailEmpty = W.Text(panel, 12, Theme.muted, "CENTER")
+    root.detailEmpty:SetPoint("CENTER")
+    root.detailEmpty:SetText("Select an item to inspect its price or jump to its recipe.")
+end
+
+local function buildFooter()
+    local line = W.Line(root, Theme.border)
+    line:SetPoint("BOTTOMLEFT", 0, 26)
+    line:SetPoint("BOTTOMRIGHT", 0, 26)
+
+    root.footer = W.Text(root, 11, Theme.muted)
+    root.footer:SetPoint("BOTTOMLEFT", 12, 8)
+
+    root.syncButton = W.Button(root, "Check Guild", 86, 18, function()
+        ns.AuctionSync.RequestNewer()
+        AuctionTab.DrawSync()
+    end)
+    root.syncButton:SetPoint("BOTTOMRIGHT", -12, 4)
+    W.Tooltip(root.syncButton, function(tip)
+        tip:AddLine("Check guild for newer Auctionator data")
+        tip:AddLine("Asks online guildmates if anyone has a more recent full Auctionator scan. Newer prices are saved in Marketplace and merged into Auctionator.", 1, 1, 1, true)
+    end)
+
+    root.syncText = W.Text(root, 11, Theme.muted, "RIGHT")
+    root.syncText:SetPoint("RIGHT", root.syncButton, "LEFT", -8, 0)
+end
+
+function AuctionTab.Build(parent, opts)
+    callbacks = opts or {}
+    root = CreateFrame("Frame", nil, parent)
+    root:SetAllPoints()
+    root:Hide()
+
+    local savedSort = ns.db and ns.db.settings and ns.db.settings.ahSort
+    if AH.SortInfo(savedSort) then
+        state.sort = savedSort
+    end
+
+    buildHeader()
+    buildFilters()
+    buildList()
+    buildDetail()
+    buildFooter()
+    root:SetScript("OnHide", function()
+        loadGen = loadGen + 1
+        loadQueue = nil
+        if model.building then
+            buildGen = buildGen + 1
+            model.building = false
+            model.built = false
+        end
+    end)
+    return root
+end
+
+-- Data gathering & drawing --------------------------------------------------
+
+local function stopNameLoader()
+    loadGen = loadGen + 1
+    loadQueue = nil
+end
+
+local function pumpNameLoader(gen)
+    if gen ~= loadGen or not (root and root:IsShown()) or not loadQueue then
+        return
+    end
+    -- Pause background server queries during combat so FPS and tooltips stay smooth.
+    if InCombatLockdown and InCombatLockdown() then
+        if C_Timer and C_Timer.After then
+            C_Timer.After(PRIME_COMBAT_WAIT, function() pumpNameLoader(gen) end)
+        end
+        return
+    end
+    local sent = 0
+    while loadIndex <= #loadQueue and sent < PRIME_BG_BATCH do
+        local e = loadQueue[loadIndex]
+        loadIndex = loadIndex + 1
+        if not e.name and requestItemLoad(e.id) then
+            sent = sent + 1
+        end
+    end
+    if loadIndex <= #loadQueue and C_Timer and C_Timer.After then
+        C_Timer.After(PRIME_BG_INTERVAL, function()
+            pumpNameLoader(gen)
+        end)
+    else
+        loadQueue = nil
+    end
+end
+
+-- Schedules gentle background item-data requests for every uncached item,
+-- starting with the currently visible list order so on-screen rows resolve first.
+local function startNameLoader()
+    stopNameLoader()
+    local queue, seen = {}, {}
+    for _, e in ipairs(model.items) do
+        if not e.name and not requested[e.id] and not seen[e.id] then
+            seen[e.id] = true
+            queue[#queue + 1] = e
+        end
+    end
+    for _, e in ipairs(model.entries) do
+        if not e.name and not requested[e.id] and not seen[e.id] then
+            seen[e.id] = true
+            queue[#queue + 1] = e
+        end
+    end
+    if #queue == 0 then
+        return
+    end
+    loadQueue, loadIndex = queue, 1
+    pumpNameLoader(loadGen)
+end
+
+local function buildCategories(seenClass)
+    local cats = { { id = "all", label = "All categories" } }
+    local classList = {}
+    for cid in pairs(seenClass) do
+        classList[#classList + 1] = { id = cid, label = itemClassName(cid) }
+    end
+    table.sort(classList, function(a, b) return a.label < b.label end)
+    for _, c in ipairs(classList) do
+        cats[#cats + 1] = c
+    end
+    return cats
+end
+
+-- Forward-declared so the time-sliced builder can finish by redrawing.
+local drawHeader, drawFooter
+
+local function commitBuild(snap, version, realm, entries, byID, seenClass, named)
+    model.snapshot = snap
+    model.entries = entries
+    model.byID = byID
+    model.namedCount = named
+    model.categories = buildCategories(seenClass)
+    model.version = version
+    model.realm = realm
+    model.built = true
+    model.building = false
+    drawHeader()
+    drawFooter()
+    AuctionTab.ApplyFilters()
+    AuctionTab.DrawSync()
+    startNameLoader()
+end
+
+-- Time-sliced entry builder: processes up to BUILD_BATCH items (or ~4ms) per
+-- frame so large 5k-10k Auctionator databases never hitch on first open.
+local function startBuild()
+    stopNameLoader()
+    buildGen = buildGen + 1
+    local gen = buildGen
+    local snap = AH.BestSnapshot()
+    local version, realm = AH.Version(), AH.RealmKey()
+    local crafted = craftedIndex()
+    local entries, byID, seenClass = {}, {}, {}
+    local named, cursor = 0, nil
+
+    model.snapshot = snap
+    model.version = version
+    model.realm = realm
+    model.built = false
+    model.building = true
+
+    local function step()
+        if gen ~= buildGen or not (root and root:IsShown()) then
+            return
+        end
+        local startMs = debugprofilestop and debugprofilestop() or nil
+        local done = 0
+        while done < BUILD_BATCH do
+            local id, price = next(snap.prices, cursor)
+            cursor = id
+            if id == nil then
+                commitBuild(snap, version, realm, entries, byID, seenClass, named)
+                return
+            end
+            local icon, classID = itemInstant(id)
+            local name, quality = resolveItem(id)
+            if name then
+                named = named + 1
+            end
+            if classID then
+                seenClass[classID] = true
+            end
+            local entry = {
+                id = id,
+                price = price,
+                age = snap.ages[id],
+                icon = icon,
+                classID = classID,
+                name = name,
+                nameLower = name and name:lower() or "",
+                quality = quality,
+                craftable = crafted[id] ~= nil,
+            }
+            entries[#entries + 1] = entry
+            byID[id] = entry
+            done = done + 1
+            if startMs and done >= 50 and (debugprofilestop() - startMs) >= BUILD_BUDGET_MS then
+                break
+            end
+        end
+        root.headSummary:SetText(string.format("Indexing %d / %d items…", #entries, snap.count))
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0, step)
+        else
+            step()
+        end
+    end
+
+    step()
+end
+
+local function updateAllMissingNames()
+    local newlyLoaded = 0
+    for _, e in ipairs(model.entries) do
+        if not e.name then
+            local name, quality = resolveItem(e.id)
+            if name then
+                e.name = name
+                e.nameLower = name:lower()
+                e.quality = quality
+                model.namedCount = model.namedCount + 1
+                newlyLoaded = newlyLoaded + 1
+            end
+        end
+    end
+    return newlyLoaded
+end
+
+local function findSelectedEntry()
+    if not state.selected then
+        return nil
+    end
+    for _, e in ipairs(model.items) do
+        if e.id == state.selected then
+            return e
+        end
+    end
+    return nil
+end
+
+local function ensureSelection()
+    if findSelectedEntry() then
+        return
+    end
+    state.selected = model.items[1] and model.items[1].id or nil
+end
+
+function AuctionTab.DrawCategoryMenu()
+    if not (root and root.catMenu) then
+        return
+    end
+    local menu = root.catMenu
+    local entries = model.categories
+    menu.entries = entries
+    menu.offset = math.max(0, math.min(menu.offset, math.max(0, #entries - MENU_ROWS)))
+    for i, row in ipairs(menu.rows) do
+        local e = entries[menu.offset + i]
+        row.entry = e
+        row:SetShown(e ~= nil)
+        if e then
+            row.label:SetText(e.label)
+            row.label:SetTextColor(unpack(e.id == state.classID and Theme.accent or Theme.text))
+        end
+    end
+    menu:SetHeight(math.min(MENU_ROWS, math.max(1, #entries)) * 20 + 8)
+    menu.scroll:Update(menu.offset, MENU_ROWS, #entries)
+end
+
+function AuctionTab.DrawSortMenu()
+    if not (root and root.sortMenu) then
+        return
+    end
+    for _, row in ipairs(root.sortMenu.rows) do
+        row.label:SetTextColor(unpack(row.sortID == state.sort and Theme.accent or Theme.text))
+    end
+end
+
+drawHeader = function()
+    local snap = model.snapshot
+    if not snap or snap.count == 0 then
+        root.headSummary:SetText("No auction prices yet — scan at the Auction House or click Check Guild.")
+        return
+    end
+    local parts = { ns.Plural(snap.count, "item") }
+    if snap.scannedAt and snap.scannedAt > 0 then
+        local when = AH.FormatScanAge(snap.scannedAt)
+        if snap.by and snap.by ~= "" then
+            parts[#parts + 1] = "Updated " .. when .. " by " .. snap.by
+        else
+            parts[#parts + 1] = "Updated " .. when
+        end
+    end
+    if model.namedCount < snap.count then
+        parts[#parts + 1] = string.format("Loading names (%d/%d)…", model.namedCount, snap.count)
+    end
+    root.headSummary:SetText(table.concat(parts, "  ·  "))
+end
+
+function AuctionTab.DrawList()
+    if not root then
+        return
+    end
+    local items = model.items
+    state.offset = math.max(0, math.min(state.offset, math.max(0, #items - ROWS)))
+    for i, row in ipairs(root.rows) do
+        local e = items[state.offset + i]
+        row.entry = e
+        row:SetShown(e ~= nil)
+        if e then
+            if not e.name then
+                requestItemLoad(e.id)
+            end
+            row.icon:SetTexture(e.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+            local label = e.name or ("Item #" .. e.id)
+            local craftTag = e.craftable and (Theme.Hex(Theme.accent) .. " · craft|r") or ""
+            row.name:SetText(Theme.QualityHex(e.quality or 1) .. label .. "|r" .. craftTag)
+            row.category:SetText(itemClassName(e.classID))
+            row.age:SetText(AH.FormatItemAge(e.age))
+            row.price:SetText(AH.Money(e.price))
+            row.selectedBg:SetShown(e.id == state.selected)
+        end
+    end
+    -- Pre-request one page ahead while scrolling (skipped in combat).
+    if not (InCombatLockdown and InCombatLockdown()) then
+        local last = math.min(#items, state.offset + ROWS * 2)
+        for i = state.offset + ROWS + 1, last do
+            local e = items[i]
+            if e and not e.name then
+                requestItemLoad(e.id)
+            end
+        end
+    end
+    root.listScroll:Update(state.offset, ROWS, #items)
+    drawListHeader()
+
+    if #items == 0 then
+        local snap = model.snapshot
+        if not snap or snap.count == 0 then
+            root.empty:SetText(AH.HasAuctionator()
+                and "No Auctionator scan data yet. Run a scan at the Auction House, or click Check Guild below."
+                or "Auctionator isn't installed and no guild scan has been synced yet. Click Check Guild below to fetch prices from a guildmate.")
+        else
+            root.empty:SetText("No items match your filter.")
+        end
+    else
+        root.empty:SetText("")
+    end
+end
+
+function AuctionTab.DrawDetail()
+    if not root then
+        return
+    end
+    local e = findSelectedEntry()
+    local has = e ~= nil
+    root.detailEmpty:SetShown(not has)
+    root.detailTile:SetShown(has)
+    root.detailName:SetShown(has)
+    root.detailMeta:SetShown(has)
+    root.detailPrice:SetShown(has)
+    root.viewRecipe:SetShown(has and e.craftable)
+    root.shop:SetShown(has and AH.HasAuctionator())
+    if not has then
+        return
+    end
+    root.detailIcon:SetTexture(e.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+    local name = e.name or ("Item #" .. e.id)
+    root.detailName:SetText(Theme.QualityHex(e.quality or 1) .. name .. "|r")
+
+    local metaParts = {}
+    local cat = itemClassName(e.classID)
+    if cat ~= "" then
+        metaParts[#metaParts + 1] = cat
+    end
+    local vendor = AH.VendorPrice(e.id)
+    if vendor then
+        metaParts[#metaParts + 1] = "Vendor: " .. AH.Money(vendor)
+    end
+    local age = AH.FormatItemAge(e.age)
+    if age ~= "" then
+        metaParts[#metaParts + 1] = "Seen " .. age
+    end
+    root.detailMeta:SetText(table.concat(metaParts, "  ·  "))
+    root.detailPrice:SetText("Auction buyout: " .. AH.Money(e.price))
+end
+
+drawFooter = function()
+    local snap = model.snapshot
+    local src
+    if snap and snap.hasLocal and snap.hasGuild then
+        src = "Auctionator + Guild sync"
+    elseif snap and snap.hasLocal then
+        src = "Local Auctionator database"
+    elseif snap and snap.hasGuild then
+        src = AH.HasAuctionator() and "Guild sync (imported to Auctionator)" or "Guild sync (Auctionator not installed)"
+    else
+        src = AH.HasAuctionator() and "Auctionator installed (no scan yet)" or "Auctionator not installed"
+    end
+    root.footer:SetText(src)
+end
+
+function AuctionTab.DrawSync()
+    if not (root and root:IsShown()) then
+        return
+    end
+    root.syncText:SetText(ns.AuctionSync.StatusText())
+    local inGuild = IsInGuild and IsInGuild()
+    local busy = ns.AuctionSync.Cooldown() > 0
+    root.syncButton:SetDisabled(not inGuild or busy)
+end
+
+function AuctionTab.ApplyFilters()
+    if not root then
+        return
+    end
+    local catLabel = "All categories"
+    for _, c in ipairs(model.categories) do
+        if c.id == state.classID then
+            catLabel = c.label
+            break
+        end
+    end
+    root.category:SetLabel(catLabel)
+    local sortInfo = AH.SortInfo(state.sort) or AH.SORTS[1]
+    root.sort:SetLabel(sortInfo.buttonLabel)
+
+    model.items = AH.FilterItems(model.entries, state)
+    ensureSelection()
+    AuctionTab.DrawList()
+    AuctionTab.DrawDetail()
+    AuctionTab.DrawCategoryMenu()
+    AuctionTab.DrawSortMenu()
+end
+
+local function queueRedraw()
+    if redrawQueued then
+        return
+    end
+    redrawQueued = true
+    local function finish()
+        redrawQueued = false
+        if not (root and root:IsShown()) then
+            return
+        end
+        drawHeader()
+        if (state.query or "") ~= "" or state.sort == "name" then
+            model.items = AH.FilterItems(model.entries, state)
+            ensureSelection()
+        end
+        AuctionTab.DrawList()
+        AuctionTab.DrawDetail()
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(REDRAW_DEBOUNCE, finish)
+    else
+        finish()
+    end
+end
+
+function AuctionTab.Refresh(force)
+    if not (root and root:IsShown()) then
+        return
+    end
+    local version, realm = AH.Version(), AH.RealmKey()
+    if not force and model.version == version and model.realm == realm then
+        if model.built then
+            AuctionTab.DrawSync()
+            if model.snapshot and model.namedCount < model.snapshot.count and not loadQueue then
+                startNameLoader()
+            end
+            return
+        end
+        if model.building then
+            AuctionTab.DrawSync()
+            return
+        end
+    end
+    startBuild()
+end
+
+-- O(1) handler for ITEM_DATA_LOAD_RESULT / GET_ITEM_INFO_RECEIVED: updates
+-- only the arriving itemID and coalesces UI redraws.
+function AuctionTab.OnItemLoaded(itemID, success)
+    if not (root and root:IsShown()) or not model.built then
+        return
+    end
+    if itemID then
+        if success == false then
+            return
+        end
+        local e = model.byID[itemID]
+        if not e or e.name then
+            return
+        end
+        local name, quality = resolveItem(itemID)
+        if not name then
+            return
+        end
+        e.name = name
+        e.nameLower = name:lower()
+        e.quality = quality
+        model.namedCount = model.namedCount + 1
+        queueRedraw()
+        return
+    end
+    if updateAllMissingNames() > 0 then
+        queueRedraw()
+    end
+end
+
+AuctionTab.ItemDataArrived = AuctionTab.OnItemLoaded
+
+ns.AuctionSync.OnState = AuctionTab.DrawSync

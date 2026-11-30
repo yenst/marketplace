@@ -3,7 +3,7 @@
 date, time = os.date, os.time
 
 local ns = {}
-for _, file in ipairs({ "Init", "Scanner", "Sync", "Data", "Auctionator" }) do
+for _, file in ipairs({ "Init", "Scanner", "Sync", "Data", "Auctionator", "AuctionSync" }) do
     assert(loadfile(file .. ".lua"))("Marketplace", ns)
 end
 
@@ -708,6 +708,170 @@ test("RecipeDB loads and covers the crafting professions", function()
         assert(db.RecipeDB[prof] and next(db.RecipeDB[prof]), "profession " .. prof)
     end
     eq(db.RecipeDB[185][18238].c, 6887, "Spotted Yellowtail")
+end)
+
+test("AH.ReadDatabase parses numeric and gear keys while skipping metadata/pets", function()
+    local prevA, prevDB, prevRealm = _G.Auctionator, ns.db, _G.GetRealmName
+    _G.GetRealmName = function() return "TestRealm" end
+    ns.db = { ah = {} }
+    local day0 = 1577826000
+    _G.Auctionator = {
+        Constants = { SCAN_DAY_0 = day0 },
+        Database = {
+            db = {
+                __dbversion = 7,
+                ["2592"] = { m = 1500, l = { [100] = 1500 }, h = { [100] = 2000 } },
+                ["7068"] = { m = 42000, l = { [102] = 42000 } },
+                ["g:7068:55"] = { m = 11111, l = { [103] = 11111 } }, -- exact key 7068 wins
+                ["g:1234:55"] = { m = 99999, l = { [104] = 99999 } },
+                ["gr:1234:55:12"] = { m = 55000, l = { [105] = 55000 } }, -- lowest variant wins
+                ["p:212"] = { m = 77777, l = { [106] = 77777 } }, -- battle pet skipped
+                ["bad"] = { m = 500 },
+            },
+        },
+    }
+    local read = ns.AH.ReadDatabase()
+    eq(read.count, 3, "numeric IDs plus gear keys, excluding pets and metadata")
+    eq(read.prices[2592], 1500)
+    eq(read.prices[7068], 42000, "exact key beats gear variant")
+    eq(read.prices[1234], 55000, "gear variant takes lowest price")
+    eq(read.days[1234], 105, "gear variant takes latest day")
+    eq(read.scannedAt, day0 + 105 * 86400, "scan timestamp derived from latest day")
+
+    ns.AH.RecordLocalScan(day0 + 105 * 86400 + 3600, "Tester")
+    local read2 = ns.AH.ReadDatabase()
+    eq(read2.scannedAt, day0 + 105 * 86400 + 3600, "exact local scan stamp beats day floor")
+
+    _G.Auctionator, ns.db, _G.GetRealmName = prevA, prevDB, prevRealm
+end)
+
+test("AH.ImportSnapshot saves to MarketplaceDB and merges into Auctionator safely", function()
+    local prevA, prevDB, prevRealm = _G.Auctionator, ns.db, _G.GetRealmName
+    _G.GetRealmName = function() return "TestRealm" end
+    ns.db = { ah = {} }
+    local day0 = 1577826000
+    local todayDay = math.floor((time() - day0) / 86400)
+    local setPriceCalls = {}
+    local rawDB = {
+        ["100"] = { m = 5000, l = { [todayDay + 1] = 5000 }, h = { [todayDay + 1] = 5000 } }, -- strictly newer local day
+        ["200"] = { m = 1000, l = { [todayDay - 2] = 1000 }, h = { [todayDay - 2] = 1000 } }, -- older local day
+    }
+    _G.Auctionator = {
+        Constants = { SCAN_DAY_0 = day0 },
+        API = { v1 = { GetAuctionPriceByItemID = function(_, id) return rawDB[tostring(id)] and rawDB[tostring(id)].m end } },
+        Database = {
+            db = rawDB,
+            SetPrice = function(self, key, price)
+                setPriceCalls[key] = price
+                self.db[key] = { m = price, l = { [todayDay] = price }, h = { [todayDay] = price } }
+            end,
+        },
+    }
+    local nowTs = time()
+    local count, imported = ns.AH.ImportSnapshot({ [100] = 2000, [200] = 3500, [300] = 8000 }, nowTs, "Alice")
+    eq(count, 3, "all 3 saved to MarketplaceDB")
+    eq(imported, 2, "newer local item 100 skipped; 200 & 300 imported")
+    eq(rawDB["100"].m, 5000, "item 100 kept newer local price")
+    eq(setPriceCalls["200"], 3500, "item 200 imported via SetPrice")
+    eq(setPriceCalls["300"], 8000, "item 300 added via SetPrice")
+
+    -- Historical (yesterday) import writes directly with yesterday's day index instead of SetPrice.
+    setPriceCalls = {}
+    local yesterdayTs = nowTs - 86400
+    local yCount, yImported = ns.AH.ImportSnapshot({ [400] = 1234 }, yesterdayTs, "Bob")
+    eq(yCount, 1); eq(yImported, 1)
+    eq(setPriceCalls["400"], nil, "historical import does not stamp today via SetPrice")
+    eq(rawDB["400"].m, 1234)
+    eq(rawDB["400"].l[todayDay - 1], 1234, "historical day preserved")
+
+    -- Without Auctionator loaded, guild snapshot still powers AH.Available and AH.AuctionPrice.
+    _G.Auctionator = nil
+    eq(ns.AH.HasAuctionator(), false)
+    eq(ns.AH.Available(), true, "guild snapshot makes prices available without Auctionator")
+    eq(ns.AH.AuctionPrice(400), 1234)
+
+    _G.Auctionator, ns.db, _G.GetRealmName = prevA, prevDB, prevRealm
+end)
+
+test("AH.FilterItems filters and sorts by query, category, craftable, and sort mode", function()
+    local entries = {
+        { id = 2592, name = "Wool Cloth", price = 1500, age = 1, classID = 7, craftable = false },
+        { id = 6887, name = "Spotted Yellowtail", price = 4200, age = 0, classID = 0, craftable = true },
+        { id = 2840, name = "Copper Bar", price = 800, age = 3, classID = 7, craftable = true },
+    }
+    local byPriceDesc = ns.AH.FilterItems(entries, { sort = "price_desc" })
+    eq(byPriceDesc[1].id, 6887); eq(byPriceDesc[3].id, 2840)
+
+    local byPriceAsc = ns.AH.FilterItems(entries, { sort = "price_asc" })
+    eq(byPriceAsc[1].id, 2840); eq(byPriceAsc[3].id, 6887)
+
+    local byName = ns.AH.FilterItems(entries, { sort = "name" })
+    eq(byName[1].id, 2840); eq(byName[2].id, 6887); eq(byName[3].id, 2592)
+
+    local byAge = ns.AH.FilterItems(entries, { sort = "age" })
+    eq(byAge[1].id, 6887); eq(byAge[3].id, 2840)
+
+    local tradeOnly = ns.AH.FilterItems(entries, { classID = 7, craftableOnly = true })
+    eq(#tradeOnly, 1); eq(tradeOnly[1].id, 2840)
+
+    local byID = ns.AH.FilterItems(entries, { query = "2592" })
+    eq(#byID, 1); eq(byID[1].id, 2592)
+
+    -- Precomputed nameLower avoids per-compare :lower() allocations.
+    local precomputed = {
+        { id = 1, name = "Zebra", nameLower = "zebra", price = 100 },
+        { id = 2, name = "Apple", nameLower = "apple", price = 200 },
+    }
+    local sortedPre = ns.AH.FilterItems(precomputed, { sort = "name", query = "app" })
+    eq(#sortedPre, 1); eq(sortedPre[1].id, 2)
+
+    local v0 = ns.AH.Version()
+    ns.AH.MarkDirty()
+    assert(ns.AH.Version() > v0, "MarkDirty increments AH.Version()")
+
+    eq(ns.AH.FormatScanAge(1000, 1030), "just now")
+    eq(ns.AH.FormatScanAge(1000, 1000 + 720), "12m ago")
+    eq(ns.AH.FormatScanAge(1000, 1000 + 7200), "2h ago")
+    eq(ns.AH.FormatScanAge(1000, 1000 + 172800), "2d ago")
+    eq(ns.AH.FormatItemAge(0), "Today")
+    eq(ns.AH.FormatItemAge(3), "3d ago")
+end)
+
+test("AuctionSync encodes and decodes a multi-chunk full scan faithfully", function()
+    local prices = {}
+    for i = 1, 400 do
+        prices[1000 + i * 7] = (i * 137) + (i % 5) * 10000
+    end
+    local lines, hash, count, totalSeq = ns.AuctionSync.Encode(prices, 1795251763, "Alice")
+    eq(count, 400)
+    assert(totalSeq >= 5, "packed into multiple chunks, got " .. totalSeq)
+    for _, line in ipairs(lines) do
+        assert(#line <= 250, "line exceeds 250 bytes: " .. #line)
+    end
+
+    local v, stamp, n, h, who = lines[1]:match("^S:(%d+):(%d+):(%d+):(%x+):(.*)$")
+    eq(v, "1"); eq(tonumber(stamp), 1795251763); eq(tonumber(n), 400); eq(h, hash); eq(who, "Alice")
+
+    local dec = ns.AuctionSync.NewDecoder(tonumber(stamp), tonumber(n), h, who)
+    for i = 2, #lines - 1 do
+        local _, chHash, seq, body = lines[i]:match("^D:(%d+):(%x+):(%d+):(.*)$")
+        eq(chHash, hash)
+        assert(ns.AuctionSync.DecodeChunk(dec, tonumber(seq), body), "chunk " .. seq)
+    end
+    local _, endHash, endSeq = lines[#lines]:match("^E:(%d+):(%x+):(%d+)$")
+    eq(endHash, hash)
+    local out, err = ns.AuctionSync.FinishDecode(dec, tonumber(endSeq))
+    assert(out, "decode failed: " .. tostring(err))
+    for id, price in pairs(prices) do
+        eq(out[id], price, "price for " .. id)
+    end
+
+    -- Missing chunk is rejected cleanly.
+    local badDec = ns.AuctionSync.NewDecoder(tonumber(stamp), tonumber(n), h, who)
+    local _, _, seq2, body2 = lines[3]:match("^D:(%d+):(%x+):(%d+):(.*)$")
+    eq(ns.AuctionSync.DecodeChunk(badDec, tonumber(seq2), body2), false, "out-of-order chunk rejected")
+    local badOut, badErr = ns.AuctionSync.FinishDecode(badDec, totalSeq)
+    eq(badOut, nil); eq(badErr, "corrupt")
 end)
 
 print(passed .. " passed, " .. failed .. " failed")

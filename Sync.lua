@@ -393,6 +393,9 @@ local function pump()
     if not retry then
         table.remove(queue, 1)
         item.sent = true
+        if item.onSent then
+            item.onSent()
+        end
     end
     C_Timer.After(retry and 1 or 0.25, pump)
 end
@@ -441,6 +444,16 @@ local function dequeue(tag)
             table.remove(queue, i)
         end
     end
+end
+
+-- Shared rate-limited transport for companion sync modules (e.g. AuctionSync)
+-- so all addon traffic stays under the same pacing budget.
+function Sync.Send(prefix, text, channel, isControl, tag, onSent)
+    enqueue({ prefix = prefix, text = text, channel = channel or "GUILD", tag = tag, onSent = onSent }, isControl)
+end
+
+function Sync.CancelTag(tag)
+    dequeue(tag)
 end
 
 local function myShare()
@@ -789,6 +802,7 @@ local function peersOnline()
     end
     return n
 end
+Sync.PeersOnline = peersOnline
 
 local function refreshFinish(r)
     if r.pending > 0 then
@@ -1176,6 +1190,9 @@ local function resetSession()
     lastMatchAt = -math.huge
     refresh = nil
     rosterSize, rosterSince = nil, nil
+    if ns.AuctionSync and ns.AuctionSync.Reset then
+        ns.AuctionSync.Reset()
+    end
 end
 
 -- At login (force): hello with our digest; whoever differs lists the

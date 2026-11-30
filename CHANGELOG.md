@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13
+
+- Auction House tab (`/mkt ah` or the right-edge Auction House icon): browse scanned Auctionator prices on the go with search (name or item ID), category and craftable filters, sorting (price, name, age), direct recipe links, and Auctionator shopping lists.
+- Guild Auctionator sync: click **Check Guild** to ask online guildmates for a more recent full Auctionator scan. Newer scans stream over the guild channel, save to Marketplace (so guildmates without Auctionator still get prices), and merge into Auctionator's own price database without overwriting newer local entries.
+- Performance: version-gated DB caching, time-sliced indexing across frames, `O(1)` item-load updates, persistent item-name caching, and combat-aware background name warming.
+
 ## 0.1.12
 
 - New icon: low-poly beaver mascot for the addon list, window header, minimap button, chat messages, and tooltips. The market stall icon stays on the guild window tab and the All professions tab.

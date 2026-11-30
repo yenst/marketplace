@@ -1,20 +1,38 @@
 local _, ns = ...
 
--- Optional Auctionator integration through its public API (Auctionator.API.v1):
--- auction prices for reagents and crafted items, and a shopping list of the
--- reagents you're missing. Everything here is a no-op without Auctionator.
+-- Optional Auctionator integration through its public API (Auctionator.API.v1)
+-- plus direct database reading/importing for the in-addon Auction House tab and
+-- guild price sync. Works without Auctionator when guild-shared prices exist.
 local AH = {}
 ns.AH = AH
 
 local CALLER = "Marketplace"
+local DAY_SECONDS = 86400
+local DEFAULT_SCAN_DAY_0 = 1577826000 -- Jan 1, 2020 UTC (Auctionator's default epoch)
+local FULL_SCAN_MIN_ITEMS = 20
+local SCAN_DEBOUNCE = 2
+
+AH.SORTS = {
+    { id = "price_desc", label = "Price: High to Low", buttonLabel = "Sort: Price (high)" },
+    { id = "price_asc", label = "Price: Low to High", buttonLabel = "Sort: Price (low)" },
+    { id = "name", label = "Name", buttonLabel = "Sort: Name" },
+    { id = "age", label = "Age: Newest", buttonLabel = "Sort: Age" },
+}
+
+local SORT_BY_ID = {}
+for _, info in ipairs(AH.SORTS) do
+    SORT_BY_ID[info.id] = info
+end
+
+function AH.SortInfo(id)
+    return SORT_BY_ID[id]
+end
+
+-- Public Auctionator API wrappers -------------------------------------------
 
 local function api()
     local a = _G.Auctionator
     return type(a) == "table" and type(a.API) == "table" and type(a.API.v1) == "table" and a.API.v1 or nil
-end
-
-function AH.Available()
-    return api() ~= nil
 end
 
 local function call(name, ...)
@@ -29,22 +47,528 @@ local function call(name, ...)
     return nil
 end
 
+function AH.HasAuctionator()
+    return api() ~= nil
+end
+
+-- Realm-scoped SavedVariables bucket for shared AH snapshots and scan stamps.
+function AH.RealmKey()
+    local realm = GetRealmName and GetRealmName()
+    if realm and realm ~= "" then
+        return realm
+    end
+    if ns.char and ns.char.realm and ns.char.realm ~= "" then
+        return ns.char.realm
+    end
+    return "default"
+end
+
+function AH.Store(create)
+    if not ns.db then
+        return nil
+    end
+    if not ns.db.ah then
+        if not create then
+            return nil
+        end
+        ns.db.ah = {}
+    end
+    local key = AH.RealmKey()
+    if not ns.db.ah[key] and create then
+        ns.db.ah[key] = {}
+    end
+    return ns.db.ah[key]
+end
+
+local function savedSnapshot()
+    local store = AH.Store(false)
+    if store and type(store.prices) == "table" and next(store.prices) ~= nil then
+        return store
+    end
+    return nil
+end
+
+function AH.Available()
+    return api() ~= nil or savedSnapshot() ~= nil
+end
+
+-- Internal Auctionator DB helpers -------------------------------------------
+
+local function scanDay0()
+    local a = _G.Auctionator
+    local c = type(a) == "table" and type(a.Constants) == "table" and a.Constants
+    if c and type(c.SCAN_DAY_0) == "number" then
+        return c.SCAN_DAY_0
+    end
+    return DEFAULT_SCAN_DAY_0
+end
+
+local function dayFromTime(ts)
+    return math.floor(((ts or ns.Now()) - scanDay0()) / DAY_SECONDS)
+end
+
+local function timeFromDay(day)
+    return scanDay0() + day * DAY_SECONDS
+end
+
+local function auctionatorDBObject()
+    local a = _G.Auctionator
+    if type(a) == "table" and type(a.Database) == "table" then
+        return a.Database
+    end
+    return nil
+end
+
+-- Resolves Auctionator's active realm price table, falling back to the global
+-- SavedVariable table if Database.db isn't exposed directly.
+local function databaseTable()
+    local dbObj = auctionatorDBObject()
+    if dbObj and type(dbObj.db) == "table" then
+        return dbObj.db
+    end
+    local saved = _G.AUCTIONATOR_PRICE_DATABASE
+    if type(saved) ~= "table" then
+        return nil
+    end
+    local a = _G.Auctionator
+    local vars = type(a) == "table" and type(a.Variables) == "table" and a.Variables
+    if vars and type(vars.GetConnectedRealmRoot) == "function" then
+        local ok, root = pcall(vars.GetConnectedRealmRoot)
+        if ok and root and type(saved[root]) == "table" then
+            return saved[root]
+        end
+    end
+    local realm = AH.RealmKey()
+    local faction = UnitFactionGroup and UnitFactionGroup("player")
+    local candidates = {
+        faction and (realm .. "_" .. faction) or nil,
+        faction and (realm .. " " .. faction) or nil,
+        realm,
+    }
+    for _, key in ipairs(candidates) do
+        if type(saved[key]) == "table" then
+            return saved[key]
+        end
+    end
+    return nil
+end
+
+local function parseNumericItemID(key)
+    if type(key) == "number" and key > 0 and key == math.floor(key) then
+        return key
+    end
+    if type(key) == "string" then
+        local digits = key:match("^(%d+)$")
+        if digits then
+            local id = tonumber(digits)
+            if id and id > 0 then
+                return id
+            end
+        end
+    end
+    return nil
+end
+
+-- Parses an Auctionator DB key into (itemID, isExact). Supports plain item IDs
+-- ("2592") as well as gear/random-enchant keys ("g:1234:55", "gr:1234:55:12").
+-- Battle pet keys ("p:...") and metadata ("__dbversion") return nil.
+local function parseDatabaseKey(key)
+    local exact = parseNumericItemID(key)
+    if exact then
+        return exact, true
+    end
+    if type(key) == "string" then
+        local gearDigits = key:match("^gr?:(%d+):")
+        if gearDigits then
+            local id = tonumber(gearDigits)
+            if id and id > 0 then
+                return id, false
+            end
+        end
+    end
+    return nil, false
+end
+
+local function entryPrice(entry)
+    if type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
+        return math.floor(entry.m + 0.5)
+    end
+    if type(entry) == "number" and entry > 0 then
+        return math.floor(entry + 0.5)
+    end
+    return nil
+end
+
+local function entryMaxDay(entry)
+    if type(entry) ~= "table" then
+        return nil
+    end
+    local best
+    for _, field in ipairs({ "l", "h" }) do
+        local hist = entry[field]
+        if type(hist) == "table" then
+            for day in pairs(hist) do
+                local n = tonumber(day)
+                if n and (not best or n > best) then
+                    best = n
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Merges one Auctionator DB entry into the output maps. Exact numeric keys
+-- always win over gear-variant keys; among variants, the lowest price wins.
+local function mergeDatabaseEntry(prices, days, exactSet, id, isExact, price, day)
+    local isNew = prices[id] == nil
+    if isExact then
+        exactSet[id] = true
+        prices[id] = price
+        if day then
+            days[id] = day
+        end
+        return isNew
+    end
+    if exactSet[id] then
+        return false
+    end
+    if isNew or price < prices[id] then
+        prices[id] = price
+    end
+    if day and (not days[id] or day > days[id]) then
+        days[id] = day
+    end
+    return isNew
+end
+
+-- Reads every item price from Auctionator's in-memory database (plain IDs and
+-- gear-variant keys). Returns { prices = { [id] = copper },
+-- days = { [id] = scanDay }, scannedAt = epoch, count = n } or nil.
+function AH.ReadDatabase()
+    local db = databaseTable()
+    if not db then
+        return nil
+    end
+    local prices, days, exactSet = {}, {}, {}
+    local count, latestDay = 0, nil
+    for key, entry in pairs(db) do
+        local id, isExact = parseDatabaseKey(key)
+        local price = id and entryPrice(entry)
+        if id and price then
+            local d = entryMaxDay(entry)
+            if mergeDatabaseEntry(prices, days, exactSet, id, isExact, price, d) then
+                count = count + 1
+            end
+            if d and (not latestDay or d > latestDay) then
+                latestDay = d
+            end
+        end
+    end
+    local store = AH.Store(false)
+    local localAt = (store and store.localScannedAt) or 0
+    local dayAt = latestDay and math.min(ns.Now(), timeFromDay(latestDay)) or 0
+    local scannedAt = math.max(localAt, dayAt)
+    return {
+        prices = prices,
+        days = days,
+        scannedAt = scannedAt,
+        count = count,
+    }
+end
+
+-- Merges received prices into Auctionator's internal database without
+-- overwriting entries from a strictly newer local scan.
+-- Returns importedCount, skippedCount.
+local importing = false
+
+local function writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay)
+    if importDay == todayDay and dbObj and type(dbObj.SetPrice) == "function" then
+        local ok = pcall(dbObj.SetPrice, dbObj, key, price)
+        if ok then
+            return true
+        end
+    end
+    local entry = type(db[key]) == "table" and db[key] or { m = price, h = {}, l = {}, a = {} }
+    entry.m = price
+    entry.l = type(entry.l) == "table" and entry.l or {}
+    entry.h = type(entry.h) == "table" and entry.h or {}
+    entry.a = type(entry.a) == "table" and entry.a or {}
+    entry.l[importDay] = entry.l[importDay] and math.min(entry.l[importDay], price) or price
+    entry.h[importDay] = entry.h[importDay] and math.max(entry.h[importDay], price) or price
+    db[key] = entry
+    return true
+end
+
+function AH.ImportToAuctionator(prices, scannedAt)
+    local db = databaseTable()
+    if not db or type(prices) ~= "table" then
+        return 0, 0
+    end
+    local dbObj = auctionatorDBObject()
+    local importDay = dayFromTime(scannedAt)
+    local todayDay = dayFromTime(ns.Now())
+    local store = AH.Store(false)
+    local localAt = (store and store.localScannedAt) or 0
+    local imported, skipped = 0, 0
+
+    importing = true
+    local ok = pcall(function()
+        for id, price in pairs(prices) do
+            if type(id) == "number" and type(price) == "number" and price > 0 then
+                local key = tostring(id)
+                local existingDay = entryMaxDay(db[key])
+                local localNewer = existingDay and (existingDay > importDay or (existingDay == importDay and localAt > scannedAt))
+                if localNewer then
+                    skipped = skipped + 1
+                elseif writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay) then
+                    imported = imported + 1
+                end
+            end
+        end
+    end)
+    importing = false
+    if not ok then
+        return 0, 0
+    end
+    return imported, skipped
+end
+
+local snapshotVersion = 1
+
+-- Monotonic counter incremented whenever local scans or guild imports change
+-- price data, so the Auction House tab skips full rebuilds on unrelated refreshes.
+function AH.Version()
+    return snapshotVersion
+end
+
+function AH.MarkDirty()
+    snapshotVersion = snapshotVersion + 1
+end
+
+-- Saves a received guild snapshot into MarketplaceDB and imports newer entries
+-- into Auctionator's database when available.
+-- Returns count, importedToAuctionator.
+function AH.ImportSnapshot(prices, scannedAt, by)
+    if type(prices) ~= "table" then
+        return 0, 0
+    end
+    local clean, count = {}, 0
+    for id, price in pairs(prices) do
+        local numID = parseNumericItemID(id)
+        if numID and type(price) == "number" and price > 0 then
+            clean[numID] = math.floor(price + 0.5)
+            count = count + 1
+        end
+    end
+    if count == 0 then
+        return 0, 0
+    end
+    local store = AH.Store(true)
+    if store then
+        store.prices = clean
+        store.scannedAt = scannedAt or ns.Now()
+        store.by = by
+        store.count = count
+    end
+    local imported = AH.ImportToAuctionator(clean, scannedAt or ns.Now())
+    AH.MarkDirty()
+    return count, imported
+end
+
+-- Records the timestamp of a local Auctionator scan.
+function AH.RecordLocalScan(at, by)
+    local store = AH.Store(true)
+    if not store then
+        return
+    end
+    store.localScannedAt = at or ns.Now()
+    if by and by ~= "" then
+        store.localBy = by
+    end
+    AH.MarkDirty()
+end
+
+-- Best combined snapshot across local Auctionator DB and guild-shared storage.
+-- Returns { prices, ages, scannedAt, by, source, count, hasLocal, hasGuild }.
+--   ages[itemID] = integer days ago (0 = today), or nil if unknown.
+function AH.BestSnapshot()
+    local localDB = AH.ReadDatabase()
+    local saved = savedSnapshot()
+    local today = dayFromTime(ns.Now())
+    local store = AH.Store(false)
+
+    local localAt = (localDB and localDB.count > 0) and localDB.scannedAt or 0
+    local savedAt = saved and (saved.scannedAt or 0) or 0
+    local savedDay = savedAt > 0 and dayFromTime(savedAt) or nil
+    local savedAge = savedDay and math.max(0, today - savedDay) or nil
+
+    local prices, ages = {}, {}
+    if localDB then
+        for id, price in pairs(localDB.prices) do
+            prices[id] = price
+            local d = localDB.days[id]
+            ages[id] = d and math.max(0, today - d) or nil
+        end
+    end
+    if saved then
+        for id, price in pairs(saved.prices) do
+            local existingDay = localDB and localDB.days[id]
+            local useSaved = (prices[id] == nil)
+                or (savedAt > localAt and (not existingDay or not savedDay or existingDay <= savedDay))
+            if useSaved then
+                prices[id] = price
+                ages[id] = savedAge
+            end
+        end
+    end
+
+    local count = 0
+    for _ in pairs(prices) do
+        count = count + 1
+    end
+    local preferGuild = savedAt > localAt and saved ~= nil
+    local bestAt = preferGuild and savedAt or localAt
+    local bestBy = preferGuild and saved.by or (store and store.localBy)
+    local source = count == 0 and "none" or (preferGuild and "guild" or "local")
+    return {
+        prices = prices,
+        ages = ages,
+        scannedAt = bestAt,
+        by = bestBy,
+        source = source,
+        count = count,
+        hasLocal = localDB ~= nil and localDB.count > 0,
+        hasGuild = saved ~= nil,
+    }
+end
+
+-- Hooks Auctionator's scan pipeline so full scans record an exact timestamp
+-- and refresh the UI. Safe no-op when Auctionator isn't loaded.
+local hooked = false
+function AH.HookScans(onScan)
+    if hooked then
+        return false
+    end
+    local dbObj = auctionatorDBObject()
+    if not (dbObj and type(dbObj.ProcessScan) == "function" and hooksecurefunc) then
+        return false
+    end
+    hooked = true
+    local burstCount, pending = 0, false
+
+    local function countEntries(tbl)
+        local n = 0
+        for _ in pairs(tbl) do
+            n = n + 1
+        end
+        return n
+    end
+
+    local function finishBurst(forceFull)
+        local n = burstCount
+        burstCount, pending = 0, false
+        local store = AH.Store(false)
+        local hadLocal = store and (store.localScannedAt or 0) > 0
+        if forceFull or n >= FULL_SCAN_MIN_ITEMS or (not hadLocal and n > 0) then
+            local me = (ns.char and (ns.char.rosterName or ns.char.name)) or (UnitName and UnitName("player"))
+            AH.RecordLocalScan(ns.Now(), me)
+        else
+            AH.MarkDirty()
+        end
+        if onScan then
+            onScan(n, forceFull)
+        end
+    end
+
+    hooksecurefunc(dbObj, "ProcessScan", function(_, priceInfo)
+        if importing then
+            return
+        end
+        if type(priceInfo) == "table" then
+            burstCount = burstCount + countEntries(priceInfo)
+        else
+            burstCount = burstCount + 1
+        end
+        if not pending and C_Timer and C_Timer.After then
+            pending = true
+            C_Timer.After(SCAN_DEBOUNCE, function() finishBurst(false) end)
+        elseif not pending then
+            finishBurst(false)
+        end
+    end)
+
+    -- Single-item updates can go through SetPrice directly on some Auctionator builds.
+    if type(dbObj.SetPrice) == "function" then
+        hooksecurefunc(dbObj, "SetPrice", function()
+            if not importing then
+                AH.MarkDirty()
+            end
+        end)
+    end
+
+    -- Also listen for Auctionator's explicit FullScan completion event when available.
+    local a = _G.Auctionator
+    local bus = type(a) == "table" and a.EventBus
+    local fullEvents = type(a) == "table" and type(a.FullScan) == "table" and a.FullScan.Events
+    if type(bus) == "table" and type(bus.Register) == "function" and fullEvents and fullEvents.ScanComplete then
+        local listener = {
+            ReceiveEvent = function(_, eventName)
+                if eventName == fullEvents.ScanComplete and not importing then
+                    finishBurst(true)
+                end
+            end,
+        }
+        pcall(bus.Register, bus, listener, { fullEvents.ScanComplete })
+    end
+    return true
+end
+
+-- Price lookup helpers ------------------------------------------------------
+
+local function savedPriceFor(itemID)
+    local saved = savedSnapshot()
+    if not saved then
+        return nil, 0
+    end
+    return saved.prices[itemID], saved.scannedAt or 0
+end
+
+local function localScanStamp()
+    local store = AH.Store(false)
+    return (store and store.localScannedAt) or 0
+end
+
+-- Last auction house price in copper (ignoring vendor prices, so crafted
+-- items and limited-supply patterns reflect the auction house). Uses guild
+-- snapshot prices when newer than local or when Auctionator isn't installed.
+function AH.AuctionPrice(itemID)
+    if not itemID then
+        return nil
+    end
+    local localPrice = call("GetAuctionPriceByItemID", itemID)
+    local guildPrice, guildAt = savedPriceFor(itemID)
+    if guildPrice and (not localPrice or guildAt > localScanStamp()) then
+        return guildPrice
+    end
+    return localPrice
+end
+
 -- Unit price in copper for a reagent: vendor price when Auctionator knows it
 -- (thread, flux, vials...), otherwise the last auction price.
 function AH.Price(itemID)
     if not itemID then
         return nil
     end
-    return call("GetVendorPriceByItemID", itemID) or call("GetAuctionPriceByItemID", itemID)
+    return call("GetVendorPriceByItemID", itemID) or AH.AuctionPrice(itemID)
 end
 
--- Last auction house price in copper (ignoring vendor prices, so crafted
--- items and limited-supply patterns reflect the auction house).
-function AH.AuctionPrice(itemID)
+-- Vendor price from Auctionator if known.
+function AH.VendorPrice(itemID)
     if not itemID then
         return nil
     end
-    return call("GetAuctionPriceByItemID", itemID)
+    return call("GetVendorPriceByItemID", itemID)
 end
 
 -- Craft yield (average count and display label, e.g. "x3" or "1-3") from a
@@ -74,7 +598,15 @@ end
 -- Days since the item was last seen at the auction house (nil if > 21 days
 -- or never).
 function AH.Age(itemID)
-    return itemID and call("GetAuctionAgeByItemID", itemID) or nil
+    if not itemID then
+        return nil
+    end
+    local localAge = call("GetAuctionAgeByItemID", itemID)
+    local guildPrice, guildAt = savedPriceFor(itemID)
+    if guildPrice and (not localAge or guildAt > localScanStamp()) and guildAt > 0 then
+        return math.max(0, dayFromTime(ns.Now()) - dayFromTime(guildAt))
+    end
+    return localAge
 end
 
 -- Pure cost breakdown for a recipe's reagents.
@@ -149,4 +681,86 @@ function AH.Money(copper)
         copper = math.floor(copper / 100 + 0.5) * 100
     end
     return ns.Coins(copper)
+end
+
+-- Browser model & formatting ------------------------------------------------
+
+-- Human-readable time since a scan timestamp.
+function AH.FormatScanAge(scannedAt, nowTime)
+    if not scannedAt or scannedAt <= 0 then
+        return "never"
+    end
+    local delta = math.max(0, (nowTime or ns.Now()) - scannedAt)
+    if delta < 60 then
+        return "just now"
+    elseif delta < 3600 then
+        return math.floor(delta / 60) .. "m ago"
+    elseif delta < DAY_SECONDS then
+        return math.floor(delta / 3600) .. "h ago"
+    end
+    return math.floor(delta / DAY_SECONDS) .. "d ago"
+end
+
+function AH.FormatItemAge(days)
+    if not days then
+        return ""
+    end
+    if days <= 0 then
+        return "Today"
+    end
+    return days .. "d ago"
+end
+
+local function lowerName(entry)
+    if entry.nameLower ~= nil then
+        return entry.nameLower
+    end
+    return entry.name and entry.name:lower() or ""
+end
+
+local function matchesQuery(entry, needle, checkID)
+    if needle == "" then
+        return true
+    end
+    local lowered = lowerName(entry)
+    if lowered ~= "" and lowered:find(needle, 1, true) then
+        return true
+    end
+    return checkID and tostring(entry.id):find(needle, 1, true) ~= nil or false
+end
+
+-- Filters and sorts AH browser entries.
+--   entries = { { id, price, age, classID, name, nameLower, craftable }, ... }
+--   opts    = { query, classID, craftableOnly, sort }
+function AH.FilterItems(entries, opts)
+    opts = opts or {}
+    local needle = (opts.query or ""):match("^%s*(.-)%s*$"):lower()
+    local checkID = needle ~= "" and needle:find("%d") ~= nil
+    local wantClass = opts.classID
+    local craftOnly = opts.craftableOnly == true
+    local out = {}
+    for _, e in ipairs(entries or {}) do
+        local classOk = wantClass == nil or wantClass == "all" or e.classID == wantClass
+        local craftOk = not craftOnly or e.craftable == true
+        if classOk and craftOk and matchesQuery(e, needle, checkID) then
+            out[#out + 1] = e
+        end
+    end
+    local sortMode = opts.sort or "price_desc"
+    table.sort(out, function(a, b)
+        if sortMode == "price_asc" then
+            if a.price ~= b.price then return a.price < b.price end
+        elseif sortMode == "name" then
+            local na, nb = lowerName(a), lowerName(b)
+            if na ~= nb then return na < nb end
+        elseif sortMode == "age" then
+            local aa, ab = a.age or 9999, b.age or 9999
+            if aa ~= ab then return aa < ab end
+            if a.price ~= b.price then return a.price > b.price end
+        else
+            if a.price ~= b.price then return a.price > b.price end
+        end
+        return a.id < b.id
+    end)
+    return out
 end

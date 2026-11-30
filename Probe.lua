@@ -154,6 +154,62 @@ function Probe.Resolve()
     MarketplaceDB.probeResolve = { windowOpen = T.IsTradeSkillReady and T.IsTradeSkillReady() or false, results = results }
 end
 
+-- /mkt probe ah: inspects Auctionator's API, Database methods, and a few
+-- sample entries so internal DB reading/importing can be verified per client.
+function Probe.AH()
+    local a = _G.Auctionator
+    local out = {
+        at = date("%Y-%m-%d %H:%M"),
+        hasAuctionator = type(a) == "table",
+        hasPriceDBGlobal = type(_G.AUCTIONATOR_PRICE_DATABASE) == "table",
+        apiV1 = {},
+        dbMethods = {},
+        constants = {},
+        priceDBKeys = {},
+        samples = {},
+    }
+    if type(a) == "table" then
+        if type(a.API) == "table" and type(a.API.v1) == "table" then
+            for k, v in pairs(a.API.v1) do
+                out.apiV1[#out.apiV1 + 1] = k .. " (" .. type(v) .. ")"
+            end
+            table.sort(out.apiV1)
+        end
+        if type(a.Database) == "table" then
+            for k, v in pairs(a.Database) do
+                out.dbMethods[#out.dbMethods + 1] = k .. " (" .. type(v) .. ")"
+            end
+            table.sort(out.dbMethods)
+        end
+        if type(a.Constants) == "table" then
+            out.constants.SCAN_DAY_0 = a.Constants.SCAN_DAY_0
+        end
+    end
+    if type(_G.AUCTIONATOR_PRICE_DATABASE) == "table" then
+        for k in pairs(_G.AUCTIONATOR_PRICE_DATABASE) do
+            out.priceDBKeys[#out.priceDBKeys + 1] = tostring(k)
+        end
+        table.sort(out.priceDBKeys)
+    end
+    local db = type(a) == "table" and type(a.Database) == "table" and type(a.Database.db) == "table" and a.Database.db
+    local total = 0
+    if db then
+        for k, v in pairs(db) do
+            total = total + 1
+            if #out.samples < 4 then
+                out.samples[#out.samples + 1] = { key = tostring(k), value = plain(v, 3) }
+            end
+        end
+    end
+    out.dbEntryCount = total
+    local read = ns.AH and ns.AH.ReadDatabase and ns.AH.ReadDatabase()
+    out.parsedCount = read and read.count or 0
+    out.parsedScanAt = read and read.scannedAt or 0
+    MarketplaceDB.probeAH = out
+    ns.Print(string.format("Auctionator probe: %d raw entries, %d parsed items; /reload to write to disk",
+        total, out.parsedCount))
+end
+
 function Probe.Run()
     local version, build, _, toc = GetBuildInfo()
     ns.Print(string.format("client %s (%s), interface %s", tostring(version), tostring(build), tostring(toc)))

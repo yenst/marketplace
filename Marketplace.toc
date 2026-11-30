@@ -18,8 +18,10 @@ Scanner.lua
 Sync.lua
 Data.lua
 Auctionator.lua
+AuctionSync.lua
 Theme.lua
 Widgets.lua
+AuctionTab.lua
 Window.lua
 GuildTab.lua
 Tooltip.lua

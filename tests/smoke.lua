@@ -882,4 +882,151 @@ win:Hide()
 ns.guildTab.scripts.OnClick(ns.guildTab)
 assert(win.shown, "the tab opens Marketplace")
 
+-- Auction House tab & guild-wide Auctionator scan sync.
+do
+    local day0 = 1577826000
+    local todayDay = math.floor((time() - day0) / 86400)
+    local ahDB = {
+        ["2592"] = { m = 1500, l = { [todayDay - 2] = 1500 }, h = { [todayDay - 2] = 1500 } },
+        ["6887"] = { m = 4000, l = { [todayDay - 2] = 4000 }, h = { [todayDay - 2] = 4000 } },
+    }
+    Auctionator = {
+        Constants = { SCAN_DAY_0 = day0 },
+        API = { v1 = {
+            GetAuctionPriceByItemID = function(_, id) return ahDB[tostring(id)] and ahDB[tostring(id)].m end,
+            GetVendorPriceByItemID = function(_, id) return id == 2592 and 100 or nil end,
+            GetAuctionAgeByItemID = function() return 2 end,
+            ConvertToSearchString = function(_, q) return '"' .. q.searchString .. '"' end,
+            CreateShoppingList = function() end,
+        } },
+        Database = {
+            db = ahDB,
+            SetPrice = function(self, key, price)
+                self.db[key] = { m = price, l = { [todayDay] = price }, h = { [todayDay] = price } }
+            end,
+            ProcessScan = function() end,
+        },
+    }
+    GetItemInfoInstant = function(id)
+        if id == 6887 then return id, "Consumable", "Food", "", 133899, 0, 5 end
+        return id, "Trade Goods", "Cloth", "", 132911, 7, 5
+    end
+    GetItemClassInfo = function(cid) return cid == 0 and "Consumable" or "Trade Goods" end
+    C_Item = {
+        GetItemNameByID = function(id) return ({ [2592] = "Wool Cloth", [6887] = "Spotted Yellowtail", [7068] = "Elemental Fire" })[id] end,
+        GetItemQualityByID = function() return 1 end,
+        GetItemInfoInstant = GetItemInfoInstant,
+        GetItemClassInfo = GetItemClassInfo,
+    }
+
+    -- Probe inspects Auctionator internals cleanly.
+    SlashCmdList.MARKETPLACE("probe ah")
+    assert(MarketplaceDB.probeAH and MarketplaceDB.probeAH.parsedCount == 2, "probe ah reads Auctionator DB")
+
+    -- Clicking the Auction House side tab switches views.
+    win:Show()
+    assert(win.ahTab and win.ah, "Auction House side tab and panel exist")
+    win.ahTab.scripts.OnClick(win.ahTab)
+    assert(win.ah.shown and not win.browse.shown, "AH tab shows Auction House view and hides Professions view")
+    assert(win.ah.rows[1].shown and win.ah.rows[1].entry.id == 6887, "highest price item sorted first")
+
+    -- /mkt ah opens straight to the Auction House tab.
+    win:Hide()
+    SlashCmdList.MARKETPLACE("ah")
+    assert(win.shown and win.ah.shown, "/mkt ah opens Auction House tab")
+
+    -- Jumping to a craftable item's recipe switches back to Professions view.
+    win.ah.rows[1].scripts.OnClick(win.ah.rows[1])
+    assert(win.ah.viewRecipe.shown, "craftable item shows View Recipe button")
+    win.ah.viewRecipe.scripts.OnClick(win.ah.viewRecipe)
+    assert(win.browse.shown and not win.ah.shown, "View Recipe switches back to Professions view")
+
+    -- Switch back to AH tab and ask the guild for a newer Auctionator scan.
+    win.ahTab.scripts.OnClick(win.ahTab)
+    out = {}
+    timers = {}
+    C_Timer.After = function(_, fn) timers[#timers + 1] = fn end
+    local function ahSent(pattern)
+        for _, m in ipairs(out) do
+            if m.prefix == "MktAH" and m.text:find(pattern) then return m.text end
+        end
+    end
+
+    win.ah.syncButton.scripts.OnClick(win.ah.syncButton)
+    assert(ahSent("^Q:1:"), "Check Guild broadcasts AH query over MktAH")
+
+    -- Dan offers a newer scan (from right now) with 3 items; Tester requests it.
+    local newerStamp = time()
+    local danPrices = { [2592] = 2200, [6887] = 5500, [7068] = 65000 }
+    local danLines, danHash, danCount = ns.AuctionSync.Encode(danPrices, newerStamp, "Dan")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("O:1:%d:%d:%s", newerStamp, danCount, danHash), "GUILD", "Dan-Mirage")
+    -- Fire OFFER_WAIT timer so Tester sends G to Dan.
+    flush()
+    assert(ahSent("^G:1:Dan%-Mirage:" .. newerStamp .. ":" .. danHash), "Tester requests newer scan from Dan")
+
+    -- Dan streams S / D / E over GUILD -> Tester imports into MarketplaceDB AND Auctionator.
+    for _, line in ipairs(danLines) do
+        fire("CHAT_MSG_ADDON", "MktAH", line, "GUILD", "Dan-Mirage")
+    end
+    assert(MarketplaceDB.ah["Mirage"] and MarketplaceDB.ah["Mirage"].prices[7068] == 65000, "guild scan saved to MarketplaceDB")
+    assert(ahDB["7068"] and ahDB["7068"].m == 65000, "guild scan merged into Auctionator DB")
+    assert(ahDB["2592"].m == 2200, "existing Auctionator item updated to newer guild price")
+    assert(win.ah.rows[1].entry.id == 7068, "AH browser refreshed with the new highest-priced item")
+    assert(win.ah.syncText.text:find("Updated 3 prices from Dan"), "sync status reports imported count and sender")
+
+    -- Reverse direction: Eve asks for newer AH data -> Tester offers and streams it on request.
+    out = {}
+    timers = {}
+    fire("CHAT_MSG_ADDON", "MktAH", "Q:1:100", "GUILD", "Eve-Mirage")
+    flush()
+    assert(ahSent("^O:1:" .. newerStamp .. ":3:" .. danHash), "Tester offers its newer scan to Eve")
+    out = {}
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("G:1:%s:%d:%s", ns.Sync.selfName, newerStamp, danHash), "GUILD", "Eve-Mirage")
+    flush()
+    assert(ahSent("^S:1:" .. newerStamp .. ":3:" .. danHash), "Tester streams start line")
+    assert(ahSent("^D:1:" .. danHash .. ":1:"), "Tester streams packed data chunk")
+    assert(ahSent("^E:1:" .. danHash .. ":1$"), "Tester streams end line")
+
+    -- Lazy item-name loading via ITEM_DATA_LOAD_RESULT updates rows in O(1) and caches names.
+    ahDB["g:12640:60"] = { m = 90000, l = { [todayDay] = 90000 }, h = { [todayDay] = 90000 } }
+    ns.AH.MarkDirty()
+    local loadedHelm = false
+    local requestedIDs = {}
+    C_Item.RequestLoadItemDataByID = function(id) requestedIDs[id] = true end
+    local origName = C_Item.GetItemNameByID
+    C_Item.GetItemNameByID = function(id)
+        if id == 12640 then return loadedHelm and "Lionheart Helm" or nil end
+        return origName(id)
+    end
+    timers = {}
+    win.ahTab.scripts.OnClick(win.ahTab)
+    assert(win.ah.rows[1].entry.id == 12640, "gear-key item appears in AH list")
+    assert(win.ah.rows[1].name.text:find("Item #12640"), "uncached item starts as Item # placeholder")
+    assert(requestedIDs[12640], "background loader requested uncached item")
+    loadedHelm = true
+    fire("ITEM_DATA_LOAD_RESULT", 12640, true)
+    flush()
+    assert(win.ah.rows[1].name.text:find("Lionheart Helm"), "ITEM_DATA_LOAD_RESULT resolves placeholder to item name")
+    assert(MarketplaceDB.itemNames[12640] == "1:Lionheart Helm", "resolved item name cached for future logins")
+
+    -- Unrelated refreshes (e.g. GUILD_ROSTER_UPDATE) skip full DB rebuild when version is unchanged.
+    local readCount = 0
+    local origRead = ns.AH.ReadDatabase
+    ns.AH.ReadDatabase = function() readCount = readCount + 1; return origRead() end
+    ns.Window.Refresh()
+    assert(readCount == 0, "AH tab skips full DB rebuild when snapshot version hasn't changed")
+    ns.AH.ReadDatabase = origRead
+
+    -- Time-sliced build handles >400 items across frames without dropping entries.
+    for i = 1, 500 do
+        ahDB[tostring(50000 + i)] = { m = 1000 + i, l = { [todayDay] = 1000 + i }, h = { [todayDay] = 1000 + i } }
+    end
+    ns.AH.MarkDirty()
+    timers = {}
+    ns.Window.Refresh()
+    assert(win.ah.headSummary.text:find("Indexing "), "large DB builds incrementally across frames")
+    flush()
+    assert(win.ah.headSummary.text:find("504 items"), "time-sliced build completes with all items: " .. tostring(win.ah.headSummary.text))
+end
+
 print("smoke test passed")

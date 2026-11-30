@@ -22,6 +22,10 @@ local function initDB()
     db.guilds = db.guilds or {}
     -- Favourite recipes (account-wide): { [recipeID] = true }.
     db.favorites = db.favorites or {}
+    -- Guild-shared and local Auctionator scan metadata, by realm.
+    db.ah = db.ah or {}
+    -- Cached item names/qualities for instant Auction House search across logins.
+    db.itemNames = db.itemNames or {}
     db.recipes = nil -- recipe metadata is now session-only; clear old saved cache
     db.public = nil  -- public listings were dropped; clear what an earlier build saved
     ns.db = db
@@ -216,6 +220,7 @@ function handlers.ADDON_LOADED(name)
     if name == ADDON then
         initDB()
         ns.Sync.Init()
+        if ns.AuctionSync then ns.AuctionSync.Init() end
         events:UnregisterEvent("ADDON_LOADED")
     end
 end
@@ -261,6 +266,9 @@ function handlers.PLAYER_LOGIN()
     noteGuild()
     noteRosterSelf()
     ns.Theme.Load()
+    if ns.AH and ns.AH.HookScans then
+        ns.AH.HookScans(function() ns.Refresh() end)
+    end
     if ns.Minimap then ns.Minimap.Init() end
     if ns.GuildTab then ns.GuildTab.Init() end
     C_Timer.After(5, fixRealm)
@@ -291,6 +299,9 @@ end
 
 function handlers.CHAT_MSG_ADDON(prefix, text, channel, sender)
     ns.Sync.OnMessage(prefix, text, channel, sender)
+    if ns.AuctionSync then
+        ns.AuctionSync.OnMessage(prefix, text, channel, sender)
+    end
 end
 
 function handlers.PLAYER_ENTERING_WORLD()
@@ -332,8 +343,14 @@ function handlers.QUEST_DATA_LOAD_RESULT()
     ns.Window.ItemDataArrived()
 end
 
-function handlers.GET_ITEM_INFO_RECEIVED()
-    ns.Window.ItemDataArrived()
+function handlers.GET_ITEM_INFO_RECEIVED(itemID, success)
+    ns.Window.ItemDataArrived(itemID, success)
+end
+
+-- C_Item.RequestLoadItemDataByID notifies via ITEM_DATA_LOAD_RESULT rather
+-- than GET_ITEM_INFO_RECEIVED.
+function handlers.ITEM_DATA_LOAD_RESULT(itemID, success)
+    ns.Window.ItemDataArrived(itemID, success)
 end
 
 -- A recipe learned: scan catalog for newly learned recipes without the window.
@@ -365,6 +382,7 @@ end)
 
 local HELP = {
     "/marketplace (or /mkt) - open the browser",
+    "/mkt ah - open the Auction House prices tab",
     "/mkt status - what Marketplace knows about this character's professions",
     "/mkt guild - guildmates' professions received so far",
     "/mkt tooltips - show / hide guild crafters on item and pattern tooltips",
@@ -372,10 +390,12 @@ local HELP = {
     "/mkt debug - show / hide guild sync activity in chat",
     "/mkt probe - check which profession and messaging APIs this client has",
     "/mkt probe trade - with a profession window open, save its recipe data for development",
+    "/mkt probe ah - save Auctionator API/database structure for development",
 }
 
 local COMMANDS = {
     [""] = function() ns.Window.Toggle() end,
+    ah = function() ns.Window.ShowAuctions() end,
     status = function() ns.Print("Professions: " .. professionSummary(ns.char)) end,
     guild = function()
         for _, line in ipairs(ns.Sync.Report()) do
@@ -396,6 +416,8 @@ local COMMANDS = {
             ns.Probe.Trade()
         elseif args == "resolve" then
             ns.Probe.Resolve()
+        elseif args == "ah" then
+            ns.Probe.AH()
         else
             ns.Probe.Run()
         end
