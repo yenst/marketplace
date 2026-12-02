@@ -1065,6 +1065,135 @@ test("AH.HookScans attaches late, tracks ProcessScan/SetPrice/ScanComplete/Regis
         prevA, prevDB, prevRealm, prevHook, prevTimer, prevNow, prevChar
 end)
 
+test("Sync.Djb2Step matches Sync.Djb2 across arbitrary chunk boundaries", function()
+    local text = "100=2500,200=4500,300=99999,12640=500000"
+    local h = ns.Sync.DJB2_INIT
+    h = ns.Sync.Djb2Step(h, text:sub(1, 12))
+    h = ns.Sync.Djb2Step(h, text:sub(13, 25))
+    h = ns.Sync.Djb2Step(h, text:sub(26))
+    eq(string.format("%08x", h), ns.Sync.Djb2(text), "streaming djb2 matches single-pass")
+end)
+
+test("AH caches ReadDatabase/BestSnapshot, slices async reads/imports, and tracks KnownStamp in O(1)", function()
+    local prevA, prevDB, prevRealm, prevTimer = _G.Auctionator, ns.db, _G.GetRealmName, _G.C_Timer
+    _G.GetRealmName = function() return "SliceRealm" end
+    ns.db = { ah = {}, settings = { ahImport = true } }
+    local day0 = 1577826000
+    local todayDay = math.floor((time() - day0) / 86400)
+    local raw = {}
+    for i = 1, 1500 do
+        raw[tostring(i)] = { m = 100 + i, h = { [tostring(todayDay - 1)] = 100 + i } }
+    end
+    _G.Auctionator = { Constants = { SCAN_DAY_0 = day0 }, Database = { db = raw } }
+    ns.AH.MarkDirty()
+
+    -- KnownStamp is O(1) and does not populate the DB cache.
+    eq(ns.AH.HasCachedSnapshot(), false)
+    eq(ns.AH.KnownStamp(), 0)
+    eq(ns.AH.HasCachedSnapshot(), false, "KnownStamp does not read Auctionator DB")
+
+    -- Async read slices 1500 entries across multiple frames and coalesces concurrent callers.
+    local queue = {}
+    _G.C_Timer = { After = function(_, fn) queue[#queue + 1] = fn end }
+    local snapA, snapB
+    ns.AH.BestSnapshotAsync(function(s) snapA = s end, true)
+    ns.AH.BestSnapshotAsync(function(s) snapB = s end, true)
+    assert(snapA == nil and #queue == 1, "deferred async read coalesces callers onto one job")
+    local steps = 0
+    while #queue > 0 do
+        local fn = table.remove(queue, 1)
+        fn()
+        steps = steps + 1
+    end
+    assert(steps >= 3, "1500-entry DB split across multiple frames, got " .. steps)
+    eq(snapA.count, 1500)
+    eq(snapB.count, 1500)
+    eq(ns.AH.HasCachedSnapshot(), true)
+    eq(ns.AH.KnownStamp(), day0 + (todayDay - 1) * 86400, "KnownStamp reflects cached DB day floor")
+    assert(ns.AH.BestSnapshot() == snapA, "subsequent BestSnapshot returns cached table")
+
+    -- MarkDirty invalidates cache; deleting the active cursor key mid-read restarts cleanly.
+    ns.AH.MarkDirty()
+    local snapC
+    ns.AH.ReadDatabaseAsync(function(r) snapC = r end, true)
+    local firstStep = table.remove(queue, 1)
+    firstStep()
+    local cur
+    for _ = 1, 200 do
+        cur = next(raw, cur)
+    end
+    raw[cur] = nil -- invalidates the exact cursor key held by the in-flight reader
+    while #queue > 0 do
+        table.remove(queue, 1)()
+    end
+    eq(snapC.count, 1499, "mid-read cursor deletion restarts cleanly")
+
+    -- ImportSnapshotAsync slices >250 items across frames and imports all into Auctionator.
+    local incomingPrices = {}
+    for i = 1, 600 do
+        incomingPrices[20000 + i] = 5000 + i
+    end
+    local gotCount, gotImported
+    ns.AH.ImportSnapshotAsync(incomingPrices, time(), "Alice", function(c, imp)
+        gotCount, gotImported = c, imp
+    end)
+    assert(gotImported == nil and #queue > 0, "600-item import splits across frames")
+    local impSteps = 0
+    while #queue > 0 do
+        table.remove(queue, 1)()
+        impSteps = impSteps + 1
+    end
+    assert(impSteps >= 2, "import ran in multiple slices")
+    eq(gotCount, 600)
+    eq(gotImported, 600)
+    eq(raw["20600"].m, 5600)
+
+    _G.Auctionator, ns.db, _G.GetRealmName, _G.C_Timer = prevA, prevDB, prevRealm, prevTimer
+    ns.AH.MarkDirty()
+end)
+
+test("AuctionSync guards combat, skips sync DB reads in CHAT_MSG_ADDON, and suppresses losing offers", function()
+    local prevA, prevDB, prevRealm, prevGuild, prevTimer, prevCombat, prevSend, prevSelf =
+        _G.Auctionator, ns.db, _G.GetRealmName, _G.IsInGuild, _G.C_Timer, _G.InCombatLockdown, ns.Sync.Send, ns.Sync.selfName
+    _G.GetRealmName = function() return "CombatRealm" end
+    _G.IsInGuild = function() return true end
+    ns.db = { ah = {}, settings = { ahSync = true, ahAutoSync = true, ahImport = true } }
+    ns.Sync.selfName = "Me-CombatRealm"
+    local sent = {}
+    ns.Sync.Send = function(_, text) sent[#sent + 1] = text end
+    local queue = {}
+    _G.C_Timer = { After = function(_, fn) queue[#queue + 1] = fn end }
+    local raw = { ["2592"] = { m = 1500, h = { [2500] = 1500 } } }
+    _G.Auctionator = { Constants = { SCAN_DAY_0 = 1577826000 }, API = { v1 = {} }, Database = { db = raw } }
+    ns.AH.MarkDirty()
+    ns.AuctionSync.Reset()
+
+    -- In combat: Q and passive S do nothing and never read Auctionator DB.
+    _G.InCombatLockdown = function() return true end
+    ns.AuctionSync.OnMessage("MktAH", "Q:1:100", "GUILD", "Eve-CombatRealm")
+    ns.AuctionSync.OnMessage("MktAH", "S:1:" .. (time() + 100) .. ":1:deadbeef:Dan", "GUILD", "Dan-CombatRealm")
+    eq(#queue, 0, "combat Q and passive S queue no background work")
+    eq(#sent, 0, "combat Q sends no offer")
+    eq(ns.AH.HasCachedSnapshot(), false, "combat Q/S never read Auctionator DB")
+
+    -- Out of combat: Q defers DB work off CHAT_MSG_ADDON, and a newer rival O aborts our offer.
+    _G.InCombatLockdown = function() return false end
+    ns.db.settings.ahAutoSync = false -- isolate rival offer suppression from passive auto-pull
+    ns.AuctionSync.OnMessage("MktAH", "Q:1:100", "GUILD", "Eve-CombatRealm")
+    eq(ns.AH.HasCachedSnapshot(), false, "Q does not read DB synchronously inside CHAT_MSG_ADDON")
+    eq(#queue, 1, "Q deferred snapshot read onto timer")
+    ns.AuctionSync.OnMessage("MktAH", "O:1:" .. (time() + 500) .. ":10:abcdef01", "GUILD", "Rival-CombatRealm")
+    while #queue > 0 do
+        table.remove(queue, 1)()
+    end
+    eq(#sent, 0, "newer rival offer arriving during async prep suppresses our offer")
+
+    _G.Auctionator, ns.db, _G.GetRealmName, _G.IsInGuild, _G.C_Timer, _G.InCombatLockdown, ns.Sync.Send, ns.Sync.selfName =
+        prevA, prevDB, prevRealm, prevGuild, prevTimer, prevCombat, prevSend, prevSelf
+    ns.AuctionSync.Reset()
+    ns.AH.MarkDirty()
+end)
+
 print(passed .. " passed, " .. failed .. " failed")
 if failed > 0 then
     os.exit(1)

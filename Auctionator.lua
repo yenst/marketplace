@@ -11,6 +11,14 @@ local DAY_SECONDS = 86400
 local DEFAULT_SCAN_DAY_0 = 1577826000 -- Jan 1, 2020 UTC (Auctionator's default epoch)
 local FULL_SCAN_MIN_ITEMS = 20
 local SCAN_DEBOUNCE = 2
+local READ_BATCH = 200
+local MERGE_BATCH = 400
+local SANITIZE_BATCH = 400
+local IMPORT_BATCH = 40
+local SLICE_BUDGET_MS = 1.5
+local BG_SLICE_DELAY = 0.02
+local COMBAT_RETRY_WAIT = 1
+local SCAN_COUNT_CAP = 100
 
 AH.SORTS = {
     { id = "price_desc", label = "Price: High to Low", buttonLabel = "Sort: Price (high)" },
@@ -158,19 +166,19 @@ local function databaseTable()
 end
 
 local function parseNumericItemID(key)
-    if type(key) == "number" and key > 0 and key == math.floor(key) then
-        return key
+    local t = type(key)
+    if t == "number" then
+        return (key > 0 and key == math.floor(key)) and key or nil
     end
-    if type(key) == "string" then
-        local digits = key:match("^(%d+)$")
-        if digits then
-            local id = tonumber(digits)
-            if id and id > 0 then
-                return id
-            end
-        end
+    if t ~= "string" or #key == 0 then
+        return nil
     end
-    return nil
+    local b = key:byte(1)
+    if b < 48 or b > 57 or key:find("%D") then
+        return nil
+    end
+    local id = tonumber(key)
+    return (id and id > 0) and id or nil
 end
 
 -- Parses an Auctionator DB key into (itemID, isExact). Supports plain item IDs
@@ -181,14 +189,13 @@ local function parseDatabaseKey(key)
     if exact then
         return exact, true
     end
-    if type(key) == "string" then
-        local gearDigits = key:match("^gr?:(%d+):")
-        if gearDigits then
-            local id = tonumber(gearDigits)
-            if id and id > 0 then
-                return id, false
-            end
-        end
+    if type(key) ~= "string" or key:byte(1) ~= 103 then -- 'g'
+        return nil, false
+    end
+    local gearDigits = key:match("^gr?:(%d+):")
+    local id = gearDigits and tonumber(gearDigits)
+    if id and id > 0 then
+        return id, false
     end
     return nil, false
 end
@@ -203,23 +210,25 @@ local function entryPrice(entry)
     return nil
 end
 
+local function maxTableDay(hist, best)
+    if type(hist) ~= "table" then
+        return best
+    end
+    for day in pairs(hist) do
+        local n = type(day) == "number" and day or tonumber(day)
+        if n and (not best or n > best) then
+            best = n
+        end
+    end
+    return best
+end
+
 local function entryMaxDay(entry)
     if type(entry) ~= "table" then
         return nil
     end
-    local best
-    for _, field in ipairs({ "l", "h" }) do
-        local hist = entry[field]
-        if type(hist) == "table" then
-            for day in pairs(hist) do
-                local n = tonumber(day)
-                if n and (not best or n > best) then
-                    best = n
-                end
-            end
-        end
-    end
-    return best
+    local best = maxTableDay(entry.h, nil)
+    return maxTableDay(entry.l, best)
 end
 
 -- Merges one Auctionator DB entry into the output maps. Exact numeric keys
@@ -246,6 +255,136 @@ local function mergeDatabaseEntry(prices, days, exactSet, id, isExact, price, da
     return isNew
 end
 
+local snapshotVersion = 1
+local cachedRead = nil
+local cachedBest = nil
+local activeRead = nil
+local activeBest = nil
+local importGen = 0
+
+local function currentLocalAt()
+    local store = AH.Store(false)
+    return (store and store.localScannedAt) or 0
+end
+
+local function validReadCache(db)
+    if not cachedRead then
+        return nil
+    end
+    if cachedRead.db ~= db or cachedRead.realm ~= AH.RealmKey() or cachedRead.version ~= snapshotVersion then
+        return nil
+    end
+    if cachedRead.localAt ~= currentLocalAt() then
+        return nil
+    end
+    return cachedRead.result
+end
+
+local function validBestCache(db)
+    if not cachedBest then
+        return nil
+    end
+    local store = AH.Store(false)
+    local saved = savedSnapshot()
+    local savedPrices = saved and saved.prices or nil
+    local localAt = (store and store.localScannedAt) or 0
+    local savedAt = (saved and saved.scannedAt) or 0
+    if cachedBest.db ~= db or cachedBest.store ~= store or cachedBest.savedPrices ~= savedPrices then
+        return nil
+    end
+    if cachedBest.realm ~= AH.RealmKey() or cachedBest.version ~= snapshotVersion or cachedBest.today ~= dayFromTime(ns.Now()) then
+        return nil
+    end
+    if cachedBest.localAt ~= localAt or cachedBest.savedAt ~= savedAt then
+        return nil
+    end
+    return cachedBest.result
+end
+
+-- Monotonic counter incremented whenever local scans or guild imports change
+-- price data, so caches and the Auction House tab skip redundant rebuilds.
+function AH.Version()
+    return snapshotVersion
+end
+
+function AH.MarkDirty()
+    snapshotVersion = snapshotVersion + 1
+    cachedRead = nil
+    cachedBest = nil
+    activeRead = nil
+    activeBest = nil
+end
+
+-- Fast O(1) best known scan timestamp without scanning Auctionator's DB.
+-- Uses saved local/guild timestamps plus any cached DB read's day floor.
+function AH.KnownStamp()
+    local store = AH.Store(false)
+    local localAt = (store and store.localScannedAt) or 0
+    local saved = savedSnapshot()
+    local savedAt = (saved and saved.scannedAt) or 0
+    local cachedAt = 0
+    local db = databaseTable()
+    if cachedRead and cachedRead.db == db and cachedRead.realm == AH.RealmKey() then
+        cachedAt = cachedRead.result.scannedAt or 0
+    end
+    return math.max(localAt, savedAt, cachedAt)
+end
+
+-- True when BestSnapshot can be served without reading Auctionator's DB.
+function AH.HasCachedSnapshot()
+    local db = databaseTable()
+    if not db then
+        return true
+    end
+    return validBestCache(db) ~= nil or validReadCache(db) ~= nil
+end
+
+local function newReadState()
+    return { prices = {}, days = {}, exactSet = {}, count = 0, latestDay = nil, cursor = nil }
+end
+
+local function processDatabaseEntry(st, key, entry)
+    local id, isExact = parseDatabaseKey(key)
+    if not id then
+        return
+    end
+    if not isExact and st.exactSet[id] then
+        return
+    end
+    local price = entryPrice(entry)
+    if not price then
+        return
+    end
+    local d = entryMaxDay(entry)
+    if mergeDatabaseEntry(st.prices, st.days, st.exactSet, id, isExact, price, d) then
+        st.count = st.count + 1
+    end
+    if d and (not st.latestDay or d > st.latestDay) then
+        st.latestDay = d
+    end
+end
+
+local function finalizeRead(st, db, version, realm)
+    local localAt = currentLocalAt()
+    local dayAt = st.latestDay and math.min(ns.Now(), timeFromDay(st.latestDay)) or 0
+    local result = {
+        prices = st.prices,
+        days = st.days,
+        scannedAt = math.max(localAt, dayAt),
+        count = st.count,
+    }
+    if version == snapshotVersion and db == databaseTable() and realm == AH.RealmKey() then
+        cachedRead = {
+            db = db,
+            realm = realm,
+            version = version,
+            localAt = localAt,
+            result = result,
+        }
+    end
+    return result
+end
+
 -- Reads every item price from Auctionator's in-memory database (plain IDs and
 -- gear-variant keys). Returns { prices = { [id] = copper },
 -- days = { [id] = scanDay }, scannedAt = epoch, count = n } or nil.
@@ -254,31 +393,113 @@ function AH.ReadDatabase()
     if not db then
         return nil
     end
-    local prices, days, exactSet = {}, {}, {}
-    local count, latestDay = 0, nil
+    local hit = validReadCache(db)
+    if hit then
+        return hit
+    end
+    local st = newReadState()
     for key, entry in pairs(db) do
-        local id, isExact = parseDatabaseKey(key)
-        local price = id and entryPrice(entry)
-        if id and price then
-            local d = entryMaxDay(entry)
-            if mergeDatabaseEntry(prices, days, exactSet, id, isExact, price, d) then
-                count = count + 1
+        processDatabaseEntry(st, key, entry)
+    end
+    return finalizeRead(st, db, snapshotVersion, AH.RealmKey())
+end
+
+local function restartReadJob(job)
+    if activeRead == job then
+        activeRead = nil
+    end
+    local cbs = job.callbacks
+    job.callbacks = {}
+    for _, cb in ipairs(cbs) do
+        AH.ReadDatabaseAsync(cb, true)
+    end
+end
+
+local function finishReadJob(job)
+    if activeRead == job then
+        activeRead = nil
+    end
+    local result = finalizeRead(job.state, job.db, job.version, job.realm)
+    local cbs = job.callbacks
+    job.callbacks = {}
+    for _, cb in ipairs(cbs) do
+        cb(result)
+    end
+end
+
+-- Time-sliced Auctionator DB reader: spreads large 50k+ databases across frames
+-- (<= SLICE_BUDGET_MS per frame) and coalesces concurrent callers.
+function AH.ReadDatabaseAsync(callback, deferFirst)
+    local db = databaseTable()
+    if not db then
+        callback(nil)
+        return
+    end
+    local hit = validReadCache(db)
+    if hit then
+        callback(hit)
+        return
+    end
+    if not (C_Timer and C_Timer.After) then
+        callback(AH.ReadDatabase())
+        return
+    end
+    local realm = AH.RealmKey()
+    if activeRead and activeRead.db == db and activeRead.version == snapshotVersion and activeRead.realm == realm then
+        if not deferFirst then
+            activeRead.background = false
+        end
+        activeRead.callbacks[#activeRead.callbacks + 1] = callback
+        return
+    end
+    local job = {
+        db = db,
+        version = snapshotVersion,
+        realm = realm,
+        background = deferFirst == true,
+        state = newReadState(),
+        callbacks = { callback },
+    }
+    activeRead = job
+
+    local function step()
+        if job.version ~= snapshotVersion or job.db ~= databaseTable() or job.realm ~= AH.RealmKey() then
+            restartReadJob(job)
+            return
+        end
+        if job.background and InCombatLockdown and InCombatLockdown() then
+            C_Timer.After(COMBAT_RETRY_WAIT, step)
+            return
+        end
+        local st = job.state
+        -- Guard against Auctionator deleting a key between frames (invalid next cursor).
+        if st.cursor ~= nil and db[st.cursor] == nil then
+            st = newReadState()
+            job.state = st
+        end
+        local startMs = debugprofilestop and debugprofilestop() or nil
+        local done = 0
+        while done < READ_BATCH do
+            local key, entry = next(db, st.cursor)
+            st.cursor = key
+            if key == nil then
+                finishReadJob(job)
+                return
             end
-            if d and (not latestDay or d > latestDay) then
-                latestDay = d
+            processDatabaseEntry(st, key, entry)
+            done = done + 1
+            if startMs and done % 20 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
+                break
             end
         end
+        C_Timer.After(job.background and BG_SLICE_DELAY or 0, step)
     end
-    local store = AH.Store(false)
-    local localAt = (store and store.localScannedAt) or 0
-    local dayAt = latestDay and math.min(ns.Now(), timeFromDay(latestDay)) or 0
-    local scannedAt = math.max(localAt, dayAt)
-    return {
-        prices = prices,
-        days = days,
-        scannedAt = scannedAt,
-        count = count,
-    }
+
+    if deferFirst then
+        C_Timer.After(BG_SLICE_DELAY, step)
+    else
+        step()
+    end
 end
 
 -- Merges received prices into Auctionator's internal database without
@@ -305,6 +526,29 @@ local function writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay)
     return true
 end
 
+local function importOneEntry(db, dbObj, id, price, importDay, todayDay, localAt, scannedAt)
+    if type(id) ~= "number" or type(price) ~= "number" or price <= 0 then
+        return 0, 0
+    end
+    local key = tostring(id)
+    local existingDay = entryMaxDay(db[key])
+    local localNewer = existingDay and (existingDay > importDay or (existingDay == importDay and localAt > scannedAt))
+    if localNewer then
+        return 0, 1
+    end
+    if writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay) then
+        return 1, 0
+    end
+    return 0, 0
+end
+
+local function finishImportSlice()
+    importing = false
+    if GetTime then
+        ignoreUpdatesUntil = GetTime() + 1
+    end
+end
+
 function AH.ImportToAuctionator(prices, scannedAt)
     local db = databaseTable()
     if not db or type(prices) ~= "table" then
@@ -313,45 +557,103 @@ function AH.ImportToAuctionator(prices, scannedAt)
     local dbObj = auctionatorDBObject()
     local importDay = dayFromTime(scannedAt)
     local todayDay = dayFromTime(ns.Now())
-    local store = AH.Store(false)
-    local localAt = (store and store.localScannedAt) or 0
+    local localAt = currentLocalAt()
     local imported, skipped = 0, 0
 
     importing = true
     local ok = pcall(function()
         for id, price in pairs(prices) do
-            if type(id) == "number" and type(price) == "number" and price > 0 then
-                local key = tostring(id)
-                local existingDay = entryMaxDay(db[key])
-                local localNewer = existingDay and (existingDay > importDay or (existingDay == importDay and localAt > scannedAt))
-                if localNewer then
-                    skipped = skipped + 1
-                elseif writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay) then
-                    imported = imported + 1
-                end
-            end
+            local imp, skp = importOneEntry(db, dbObj, id, price, importDay, todayDay, localAt, scannedAt)
+            imported = imported + imp
+            skipped = skipped + skp
         end
     end)
-    importing = false
-    if GetTime then
-        ignoreUpdatesUntil = GetTime() + 1
-    end
+    finishImportSlice()
     if not ok then
         return 0, 0
     end
     return imported, skipped
 end
 
-local snapshotVersion = 1
+-- Time-sliced Auctionator DB import so large guild syncs never freeze the UI
+-- or trigger script timeouts, pausing automatically while in combat.
+function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone)
+    local db = databaseTable()
+    if not db or type(prices) ~= "table" then
+        if onDone then onDone(0, 0) end
+        return
+    end
+    if not (C_Timer and C_Timer.After) then
+        local imported, skipped = AH.ImportToAuctionator(prices, scannedAt)
+        if onDone then onDone(imported, skipped) end
+        return
+    end
+    importGen = importGen + 1
+    local myGen = importGen
+    local dbObj = auctionatorDBObject()
+    local importDay = dayFromTime(scannedAt)
+    local todayDay = dayFromTime(ns.Now())
+    local localAt = currentLocalAt()
+    local imported, skipped, cursor = 0, 0, nil
 
--- Monotonic counter incremented whenever local scans or guild imports change
--- price data, so the Auction House tab skips full rebuilds on unrelated refreshes.
-function AH.Version()
-    return snapshotVersion
+    local function runSlice()
+        local startMs = debugprofilestop and debugprofilestop() or nil
+        local done = 0
+        while done < IMPORT_BATCH do
+            local id, price = next(prices, cursor)
+            cursor = id
+            if id == nil then
+                return true
+            end
+            local imp, skp = importOneEntry(db, dbObj, id, price, importDay, todayDay, localAt, scannedAt)
+            imported = imported + imp
+            skipped = skipped + skp
+            done = done + 1
+            if startMs and done % 10 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
+                return false
+            end
+        end
+        return false
+    end
+
+    local function step()
+        if myGen ~= importGen then
+            return
+        end
+        if InCombatLockdown and InCombatLockdown() then
+            C_Timer.After(COMBAT_RETRY_WAIT, step)
+            return
+        end
+        importing = true
+        local ok, finished = pcall(runSlice)
+        finishImportSlice()
+        if not ok then
+            if onDone then onDone(0, 0) end
+            return
+        end
+        if finished then
+            AH.MarkDirty()
+            if onDone then onDone(imported, skipped) end
+            return
+        end
+        C_Timer.After(BG_SLICE_DELAY, step)
+    end
+
+    step()
 end
 
-function AH.MarkDirty()
-    snapshotVersion = snapshotVersion + 1
+local function storeSnapshot(clean, count, scannedAt, by)
+    local store = AH.Store(true)
+    if store then
+        store.prices = clean
+        store.scannedAt = scannedAt
+        store.by = by
+        store.count = count
+    end
+end
+
+local function shouldImportToAuctionator()
+    return not (ns.db and ns.db.settings and ns.db.settings.ahImport == false)
 end
 
 -- Saves a received guild snapshot into MarketplaceDB and imports newer entries
@@ -372,19 +674,75 @@ function AH.ImportSnapshot(prices, scannedAt, by)
     if count == 0 then
         return 0, 0
     end
-    local store = AH.Store(true)
-    if store then
-        store.prices = clean
-        store.scannedAt = scannedAt or ns.Now()
-        store.by = by
-        store.count = count
-    end
+    local stamp = scannedAt or ns.Now()
+    storeSnapshot(clean, count, stamp, by)
     local imported = 0
-    if not (ns.db and ns.db.settings and ns.db.settings.ahImport == false) then
-        imported = AH.ImportToAuctionator(clean, scannedAt or ns.Now())
+    if shouldImportToAuctionator() then
+        imported = AH.ImportToAuctionator(clean, stamp)
     end
     AH.MarkDirty()
     return count, imported
+end
+
+-- Time-sliced variant of AH.ImportSnapshot for incoming guild transfers.
+-- Calls onDone(count, importedToAuctionator) once both storage and import finish.
+function AH.ImportSnapshotAsync(prices, scannedAt, by, onDone)
+    if type(prices) ~= "table" then
+        if onDone then onDone(0, 0) end
+        return
+    end
+    if not (C_Timer and C_Timer.After) then
+        local count, imported = AH.ImportSnapshot(prices, scannedAt, by)
+        if onDone then onDone(count, imported) end
+        return
+    end
+    local stamp = scannedAt or ns.Now()
+    local clean, count, cursor = {}, 0, nil
+
+    local function finishClean()
+        if count == 0 then
+            if onDone then onDone(0, 0) end
+            return
+        end
+        storeSnapshot(clean, count, stamp, by)
+        AH.MarkDirty()
+        if shouldImportToAuctionator() then
+            AH.ImportToAuctionatorAsync(clean, stamp, function(imported)
+                if onDone then onDone(count, imported) end
+            end)
+        elseif onDone then
+            onDone(count, 0)
+        end
+    end
+
+    local function sanitizeStep()
+        if InCombatLockdown and InCombatLockdown() then
+            C_Timer.After(COMBAT_RETRY_WAIT, sanitizeStep)
+            return
+        end
+        local startMs = debugprofilestop and debugprofilestop() or nil
+        local done = 0
+        while done < SANITIZE_BATCH do
+            local id, price = next(prices, cursor)
+            cursor = id
+            if id == nil then
+                finishClean()
+                return
+            end
+            local numID = parseNumericItemID(id)
+            if numID and type(price) == "number" and price > 0 then
+                clean[numID] = math.floor(price + 0.5)
+                count = count + 1
+            end
+            done = done + 1
+            if startMs and done % 40 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
+                break
+            end
+        end
+        C_Timer.After(BG_SLICE_DELAY, sanitizeStep)
+    end
+
+    sanitizeStep()
 end
 
 -- Records the timestamp of a local Auctionator scan.
@@ -400,49 +758,14 @@ function AH.RecordLocalScan(at, by)
     AH.MarkDirty()
 end
 
--- Best combined snapshot across local Auctionator DB and guild-shared storage.
--- Returns { prices, ages, scannedAt, by, source, count, hasLocal, hasGuild }.
---   ages[itemID] = integer days ago (0 = today), or nil if unknown.
-function AH.BestSnapshot()
-    local localDB = AH.ReadDatabase()
-    local saved = savedSnapshot()
-    local today = dayFromTime(ns.Now())
-    local store = AH.Store(false)
-
+local function finalizeBestSnapshot(db, store, saved, localDB, prices, ages, count, today, version, realm)
     local localAt = (localDB and localDB.count > 0) and localDB.scannedAt or 0
     local savedAt = saved and (saved.scannedAt or 0) or 0
-    local savedDay = savedAt > 0 and dayFromTime(savedAt) or nil
-    local savedAge = savedDay and math.max(0, today - savedDay) or nil
-
-    local prices, ages = {}, {}
-    if localDB then
-        for id, price in pairs(localDB.prices) do
-            prices[id] = price
-            local d = localDB.days[id]
-            ages[id] = d and math.max(0, today - d) or nil
-        end
-    end
-    if saved then
-        for id, price in pairs(saved.prices) do
-            local existingDay = localDB and localDB.days[id]
-            local useSaved = (prices[id] == nil)
-                or (savedAt > localAt and (not existingDay or not savedDay or existingDay <= savedDay))
-            if useSaved then
-                prices[id] = price
-                ages[id] = savedAge
-            end
-        end
-    end
-
-    local count = 0
-    for _ in pairs(prices) do
-        count = count + 1
-    end
     local preferGuild = savedAt > localAt and saved ~= nil
     local bestAt = preferGuild and savedAt or localAt
     local bestBy = preferGuild and saved.by or (store and store.localBy)
     local source = count == 0 and "none" or (preferGuild and "guild" or "local")
-    return {
+    local snap = {
         prices = prices,
         ages = ages,
         scannedAt = bestAt,
@@ -452,6 +775,199 @@ function AH.BestSnapshot()
         hasLocal = localDB ~= nil and localDB.count > 0,
         hasGuild = saved ~= nil,
     }
+    if version == snapshotVersion and db == databaseTable() and realm == AH.RealmKey() then
+        cachedBest = {
+            db = db,
+            store = store,
+            savedPrices = saved and saved.prices or nil,
+            realm = realm,
+            version = version,
+            today = today,
+            localAt = (store and store.localScannedAt) or 0,
+            savedAt = savedAt,
+            result = snap,
+        }
+    end
+    return snap
+end
+
+local function mergeBestContext(localDB, saved, today)
+    local localAt = (localDB and localDB.count > 0) and localDB.scannedAt or 0
+    local savedAt = saved and (saved.scannedAt or 0) or 0
+    local savedDay = savedAt > 0 and dayFromTime(savedAt) or nil
+    local savedAge = savedDay and math.max(0, today - savedDay) or nil
+    return localAt, savedAt, savedDay, savedAge
+end
+
+local function mergeBestFromLocal(localDB, saved, today, db, store, version, realm)
+    local localAt, savedAt, savedDay, savedAge = mergeBestContext(localDB, saved, today)
+    local prices, ages, count = {}, {}, 0
+    if localDB then
+        for id, price in pairs(localDB.prices) do
+            prices[id] = price
+            local d = localDB.days[id]
+            ages[id] = d and math.max(0, today - d) or nil
+            count = count + 1
+        end
+    end
+    if saved then
+        for id, price in pairs(saved.prices) do
+            local existingDay = localDB and localDB.days[id]
+            local isNew = prices[id] == nil
+            local useSaved = isNew or (savedAt > localAt and (not existingDay or not savedDay or existingDay <= savedDay))
+            if useSaved then
+                prices[id] = price
+                ages[id] = savedAge
+                if isNew then
+                    count = count + 1
+                end
+            end
+        end
+    end
+    return finalizeBestSnapshot(db, store, saved, localDB, prices, ages, count, today, version, realm)
+end
+
+-- Best combined snapshot across local Auctionator DB and guild-shared storage.
+-- Returns { prices, ages, scannedAt, by, source, count, hasLocal, hasGuild }.
+--   ages[itemID] = integer days ago (0 = today), or nil if unknown.
+function AH.BestSnapshot()
+    local db = databaseTable()
+    local hit = validBestCache(db)
+    if hit then
+        return hit
+    end
+    local localDB = AH.ReadDatabase()
+    local saved = savedSnapshot()
+    local today = dayFromTime(ns.Now())
+    local store = AH.Store(false)
+    return mergeBestFromLocal(localDB, saved, today, db, store, snapshotVersion, AH.RealmKey())
+end
+
+local function mergeSavedEntry(prices, ages, localDB, id, price, savedAt, localAt, savedDay, savedAge)
+    local existingDay = localDB and localDB.days[id]
+    local isNew = prices[id] == nil
+    local useSaved = isNew or (savedAt > localAt and (not existingDay or not savedDay or existingDay <= savedDay))
+    if not useSaved then
+        return 0
+    end
+    prices[id] = price
+    ages[id] = savedAge
+    return isNew and 1 or 0
+end
+
+local function mergeBestAsync(localDB, db, version, realm, job, callback)
+    local saved = savedSnapshot()
+    local today = dayFromTime(ns.Now())
+    local store = AH.Store(false)
+    local localAt, savedAt, savedDay, savedAge = mergeBestContext(localDB, saved, today)
+    local prices, ages, count = {}, {}, 0
+    local phase = localDB and "local" or (saved and "saved" or "done")
+    local cursor = nil
+
+    local function stepOne()
+        if phase == "local" then
+            local id, price = next(localDB.prices, cursor)
+            cursor = id
+            if id == nil then
+                phase = saved and "saved" or "done"
+                return false
+            end
+            prices[id] = price
+            local d = localDB.days[id]
+            ages[id] = d and math.max(0, today - d) or nil
+            count = count + 1
+            return false
+        end
+        if phase == "saved" then
+            local id, price = next(saved.prices, cursor)
+            cursor = id
+            if id == nil then
+                phase = "done"
+                return false
+            end
+            count = count + mergeSavedEntry(prices, ages, localDB, id, price, savedAt, localAt, savedDay, savedAge)
+            return false
+        end
+        return true
+    end
+
+    local function step()
+        if job.background and InCombatLockdown and InCombatLockdown() then
+            C_Timer.After(COMBAT_RETRY_WAIT, step)
+            return
+        end
+        local startMs = debugprofilestop and debugprofilestop() or nil
+        local done = 0
+        while done < MERGE_BATCH do
+            if stepOne() then
+                callback(finalizeBestSnapshot(db, store, saved, localDB, prices, ages, count, today, version, realm))
+                return
+            end
+            done = done + 1
+            if startMs and done % 40 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
+                break
+            end
+        end
+        C_Timer.After(job.background and BG_SLICE_DELAY or 0, step)
+    end
+
+    step()
+end
+
+-- Time-sliced variant of AH.BestSnapshot: returns immediately when cached, or
+-- reads Auctionator's DB and merges guild prices across frames, coalescing
+-- concurrent callers onto a single job.
+function AH.BestSnapshotAsync(callback, deferFirst)
+    local db = databaseTable()
+    local hit = validBestCache(db)
+    if hit then
+        if deferFirst and C_Timer and C_Timer.After then
+            C_Timer.After(0, function() callback(hit) end)
+        else
+            callback(hit)
+        end
+        return
+    end
+    if not (C_Timer and C_Timer.After) then
+        callback(AH.BestSnapshot())
+        return
+    end
+    local version, realm, today = snapshotVersion, AH.RealmKey(), dayFromTime(ns.Now())
+    if activeBest and activeBest.db == db and activeBest.version == version
+        and activeBest.realm == realm and activeBest.today == today then
+        if not deferFirst then
+            activeBest.background = false
+        end
+        activeBest.callbacks[#activeBest.callbacks + 1] = callback
+        return
+    end
+    local job = {
+        db = db,
+        version = version,
+        realm = realm,
+        today = today,
+        background = deferFirst == true,
+        callbacks = { callback },
+    }
+    activeBest = job
+    local function deliver(snap)
+        if activeBest == job then
+            activeBest = nil
+        end
+        local cbs = job.callbacks
+        job.callbacks = {}
+        for _, cb in ipairs(cbs) do
+            cb(snap)
+        end
+    end
+    AH.ReadDatabaseAsync(function(localDB)
+        local freshHit = validBestCache(databaseTable())
+        if freshHit then
+            deliver(freshHit)
+            return
+        end
+        mergeBestAsync(localDB, databaseTable(), version, realm, job, deliver)
+    end, deferFirst)
 end
 
 -- Hooks Auctionator's scan pipeline so scans record an exact timestamp and
@@ -461,10 +977,13 @@ local hookedDB, hookedAPI, hookedBus
 local processCount, setPriceCount, dbUpdateFired = 0, 0, false
 local burstGen = 0
 
-local function countEntries(tbl)
+local function countEntries(tbl, limit)
     local n = 0
     for _ in pairs(tbl) do
         n = n + 1
+        if limit and n >= limit then
+            break
+        end
     end
     return n
 end
@@ -524,7 +1043,7 @@ local function hookDatabaseMethods(dbObj)
             if importing then
                 return
             end
-            processCount = processCount + (type(priceInfo) == "table" and countEntries(priceInfo) or 1)
+            processCount = processCount + (type(priceInfo) == "table" and countEntries(priceInfo, SCAN_COUNT_CAP) or 1)
             scheduleScanBurst()
         end)
     end

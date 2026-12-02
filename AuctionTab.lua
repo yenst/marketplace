@@ -19,8 +19,8 @@ local SEARCH_WIDTH = 284
 local DROPDOWN_WIDTH = 156
 local CRAFTABLE_WIDTH = 104
 local MENU_ROWS = 12
-local BUILD_BATCH = 400
-local BUILD_BUDGET_MS = 4
+local BUILD_BATCH = 200
+local BUILD_BUDGET_MS = 2
 local PRIME_BG_BATCH = 15
 local PRIME_BG_INTERVAL = 0.25
 local PRIME_COMBAT_WAIT = 1.0
@@ -743,24 +743,11 @@ local function commitBuild(snap, version, realm, builtDay, entries, byID, seenCl
     end
 end
 
--- Time-sliced entry builder: processes up to BUILD_BATCH items (or ~4ms) per
--- frame so large 5k-10k Auctionator databases never hitch on first open.
-startBuild = function()
-    stopNameLoader()
-    buildGen = buildGen + 1
-    local gen = buildGen
-    local snap = AH.BestSnapshot()
-    local version, realm, builtDay = AH.Version(), AH.RealmKey(), AH.TodayDay()
+local function buildEntriesFromSnapshot(gen, snap, version, realm, builtDay)
     local crafted = craftedIndex()
     local entries, byID, seenClass = {}, {}, {}
     local named, cursor = 0, nil
-
     model.snapshot = snap
-    model.version = version
-    model.realm = realm
-    model.builtDay = builtDay
-    model.built = false
-    model.building = true
 
     local function step()
         if gen ~= buildGen then
@@ -797,7 +784,7 @@ startBuild = function()
             entries[#entries + 1] = entry
             byID[id] = entry
             done = done + 1
-            if startMs and done >= 50 and (debugprofilestop() - startMs) >= BUILD_BUDGET_MS then
+            if startMs and done % 25 == 0 and (debugprofilestop() - startMs) >= BUILD_BUDGET_MS then
                 break
             end
         end
@@ -810,6 +797,37 @@ startBuild = function()
     end
 
     step()
+end
+
+-- Time-sliced entry builder: reads Auctionator's DB and builds browser entries
+-- across frames so large 50k+ databases never hitch or time out on first open.
+startBuild = function()
+    stopNameLoader()
+    buildGen = buildGen + 1
+    local gen = buildGen
+    local version, realm, builtDay = AH.Version(), AH.RealmKey(), AH.TodayDay()
+
+    model.version = version
+    model.realm = realm
+    model.builtDay = builtDay
+    model.built = false
+    model.building = true
+    if root and root.headSummary then
+        root.headSummary:SetText("Indexing auction prices…")
+    end
+
+    local function onSnapshot(snap)
+        if gen ~= buildGen then
+            return
+        end
+        buildEntriesFromSnapshot(gen, snap, version, realm, builtDay)
+    end
+
+    if AH.BestSnapshotAsync then
+        AH.BestSnapshotAsync(onSnapshot)
+    else
+        onSnapshot(AH.BestSnapshot())
+    end
 end
 
 local function updateAllMissingNames()

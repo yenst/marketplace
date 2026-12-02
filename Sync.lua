@@ -54,13 +54,21 @@ local function clean(text)
     return (tostring(text or ""):gsub("[:;=,]", " "))
 end
 
+local strByte = string.byte
+
+Sync.DJB2_INIT = 5381
+
+-- Advances a running djb2 hash over text; start with Sync.DJB2_INIT.
+function Sync.Djb2Step(h, text)
+    for i = 1, #text do
+        h = (h * 33 + strByte(text, i)) % 4294967296
+    end
+    return h
+end
+
 -- 8 hex digit fingerprint of a string.
 function Sync.Djb2(text)
-    local h = 5381
-    for i = 1, #text do
-        h = (h * 33 + text:byte(i)) % 4294967296
-    end
-    return string.format("%08x", h)
+    return string.format("%08x", Sync.Djb2Step(Sync.DJB2_INIT, text))
 end
 
 -- Fingerprint of what's shared: professions, max skill, recipe and category

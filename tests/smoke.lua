@@ -1089,6 +1089,22 @@ do
     assert(not win.shown, "passive background sync does not pop the window open")
     assert(MarketplaceDB.ah["Mirage"].prices[7068] == 77777, "passive background sync saves newer prices")
 
+    -- Incoming MktAH Q and passive S never read Auctionator DB synchronously in CHAT_MSG_ADDON,
+    -- and are ignored completely while in combat.
+    ns.AuctionSync.Reset()
+    ns.AH.MarkDirty()
+    out = {}
+    timers = {}
+    local origInCombat = InCombatLockdown
+    InCombatLockdown = function() return true end
+    fire("CHAT_MSG_ADDON", "MktAH", "Q:1:100", "GUILD", "Eve-Mirage")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("S:1:%d:2:%s:Dan", bgStamp + 100, bgHash), "GUILD", "Dan-Mirage")
+    assert(not ns.AH.HasCachedSnapshot() and #timers == 0, "combat MktAH Q/S do zero DB work")
+    InCombatLockdown = function() return false end
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("S:1:%d:2:%s:Dan", bgStamp - 10, bgHash), "GUILD", "Dan-Mirage")
+    assert(not ns.AH.HasCachedSnapshot(), "passive S checks KnownStamp in O(1) without reading DB")
+    InCombatLockdown = origInCombat
+
     -- Blizzard Settings panel registered at login and /mkt settings opens it.
     assert(ns.SettingsPanel.Frame() ~= nil, "Settings panel builds canvas frame")
     assert(ns.SettingsPanel.CategoryID() == 42, "Settings panel registers with Blizzard Settings")

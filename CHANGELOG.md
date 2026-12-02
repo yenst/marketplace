@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.16
+
+- Fixed `script ran too long` crashes on large Auctionator databases during guild AH sync (`CHAT_MSG_ADDON`):
+  - Cached Auctionator DB reads and snapshots, optimized key/history parsing, and added an `O(1)` timestamp check so incoming guild sync messages no longer rescan the full database.
+  - Time-sliced all Auctionator DB reads, snapshot merges, hashing, encoding, and Auctionator imports into tiny `~1.5ms` slices with inter-slice breathing room (`20ms` in the background) so background sync never hitches or drops FPS.
+  - Computed incoming transfer hashes incrementally per chunk (`O(1)` verification on completion) and paused/skipped background AH sync work while in combat.
+
 ## 0.1.15
 
 - Auction House timestamps & scan updates: fixed the "Updated …" age text freezing over time by refreshing it live while open and on reopen/tab switch, handling day rollovers (`Today` → `1d ago`), and hardening scan hooks (late attach on `PLAYER_ENTERING_WORLD`/`AUCTION_HOUSE_SHOW`, `IncrementalScan`/`ReplicateScan` completion events, `SetPrice`, and `RegisterForDBUpdate`).
