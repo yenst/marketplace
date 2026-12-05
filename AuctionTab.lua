@@ -158,29 +158,6 @@ local function hoverTexture(frame)
     return tex
 end
 
-local function iconTile(parent, size)
-    local tile = W.Panel(parent, Theme.bgRaised)
-    tile:SetSize(size, size)
-    tile.icon = tile:CreateTexture(nil, "ARTWORK")
-    tile.icon:SetPoint("TOPLEFT", 2, -2)
-    tile.icon:SetPoint("BOTTOMRIGHT", -2, 2)
-    tile.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    return tile
-end
-
-local function dropdownButton(parent, label, width, onClick)
-    local button = W.Button(parent, label, width, 24, onClick)
-    button.text:ClearAllPoints()
-    button.text:SetPoint("LEFT", 10, 0)
-    button.text:SetPoint("RIGHT", -22, 0)
-    button.text:SetJustifyH("LEFT")
-    local arrow = button:CreateTexture(nil, "ARTWORK")
-    arrow:SetSize(14, 14)
-    arrow:SetPoint("RIGHT", -6, 0)
-    arrow:SetTexture("Interface\\Buttons\\Arrow-Down-Up")
-    return button
-end
-
 local function hideMenus()
     if not root then
         return
@@ -196,8 +173,8 @@ end
 -- Building ------------------------------------------------------------------
 
 local function buildHeader()
-    local tile = iconTile(root, 44)
-    tile:SetPoint("TOPLEFT", PAD, -42)
+    local tile = W.IconTile(root, 44)
+    tile:SetPoint("TOPLEFT", PAD, -40)
     tile.icon:SetTexture(AUCTIONEER_ICON)
 
     root.headTitle = W.Text(root, 15)
@@ -209,8 +186,8 @@ local function buildHeader()
     root.headSummary:SetPoint("RIGHT", root, "RIGHT", -PAD, 0)
 
     local line = W.Line(root)
-    line:SetPoint("TOPLEFT", PAD, -94)
-    line:SetPoint("TOPRIGHT", -PAD, -94)
+    line:SetPoint("TOPLEFT", PAD, -92)
+    line:SetPoint("TOPRIGHT", -PAD, -92)
 end
 
 local function setCategory(classID)
@@ -232,7 +209,7 @@ local function setSort(sortID)
 end
 
 local function buildCategoryMenu()
-    local menu = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    local menu = W.Panel(root, "popup")
     menu:SetSize(190, MENU_ROWS * 20 + 8)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:EnableMouse(true)
@@ -273,7 +250,7 @@ local function buildCategoryMenu()
 end
 
 local function buildSortMenu()
-    local menu = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    local menu = W.Panel(root, "popup")
     menu:SetSize(168, #AH.SORTS * 20 + 8)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:EnableMouse(true)
@@ -313,7 +290,7 @@ local function buildFilters()
     root.search:SetPoint("TOPLEFT", PAD, -102)
     root.search:HookScript("OnEditFocusGained", hideMenus)
 
-    root.category = dropdownButton(root, "All categories", DROPDOWN_WIDTH, function()
+    root.category = W.DropdownButton(root, "All categories", DROPDOWN_WIDTH, function()
         local show = not root.catMenu:IsShown()
         hideMenus()
         if show then
@@ -327,7 +304,7 @@ local function buildFilters()
     root.category:SetPoint("LEFT", root.search, "RIGHT", 8, 0)
     buildCategoryMenu()
 
-    root.sort = dropdownButton(root, "Sort: Price (high)", DROPDOWN_WIDTH, function()
+    root.sort = W.DropdownButton(root, "Sort: Price (high)", DROPDOWN_WIDTH, function()
         local show = not root.sortMenu:IsShown()
         hideMenus()
         if show then
@@ -471,7 +448,7 @@ local function buildListRow(list, index)
 end
 
 local function buildList()
-    local list = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    local list = W.Panel(root, "inset")
     list:SetPoint("TOPLEFT", PAD, -LIST_TOP)
     list:SetPoint("TOPRIGHT", -PAD, -LIST_TOP)
     list:SetHeight(LIST_HEIGHT)
@@ -502,13 +479,13 @@ local function buildList()
 end
 
 local function buildDetail()
-    local panel = W.Panel(root, { 0.04, 0.06, 0.08, 1 })
+    local panel = W.Panel(root, "inset")
     panel:SetPoint("TOPLEFT", PAD, -DETAIL_TOP)
     panel:SetPoint("TOPRIGHT", -PAD, -DETAIL_TOP)
     panel:SetHeight(DETAIL_HEIGHT)
     root.detail = panel
 
-    local tile = iconTile(panel, 44)
+    local tile = W.IconTile(panel, 44)
     tile:SetPoint("LEFT", 12, 0)
     tile:EnableMouse(true)
     tile:SetScript("OnEnter", function(self)
@@ -559,15 +536,8 @@ local function buildDetail()
         if listName then
             ns.Print('Added to shopping list "' .. listName .. '".')
         end
-    end)
+    end, { icon = AUCTIONATOR_LOGO, iconSize = 14 })
     root.shop:SetPoint("BOTTOMRIGHT", -12, 12)
-    root.shop.text:ClearAllPoints()
-    root.shop.text:SetPoint("LEFT", 26, 0)
-    root.shop.text:SetPoint("RIGHT", -8, 0)
-    local logo = root.shop:CreateTexture(nil, "ARTWORK")
-    logo:SetSize(14, 14)
-    logo:SetPoint("LEFT", 8, 0)
-    logo:SetTexture(AUCTIONATOR_LOGO)
     W.Tooltip(root.shop, function(tip)
         tip:AddLine("Shopping list")
         tip:AddLine("Creates an exact-search shopping list in Auctionator and runs it if the auction house is open.", 1, 1, 1, true)
@@ -582,12 +552,12 @@ end
 local drawHeader, drawFooter, startBuild
 
 local function buildFooter()
-    local line = W.Line(root, Theme.border)
-    line:SetPoint("BOTTOMLEFT", 0, 26)
-    line:SetPoint("BOTTOMRIGHT", 0, 26)
+    local line = W.Line(root, Theme.hairline)
+    line:SetPoint("BOTTOMLEFT", 0, W.FOOTER_BAR_HEIGHT)
+    line:SetPoint("BOTTOMRIGHT", 0, W.FOOTER_BAR_HEIGHT)
 
     root.footer = W.Text(root, 11, Theme.muted)
-    root.footer:SetPoint("BOTTOMLEFT", 12, 8)
+    root.footer:SetPoint("BOTTOMLEFT", 12, 7)
 
     root.syncButton = W.Button(root, "Refresh", 64, 18, function()
         if model.built then
@@ -985,6 +955,7 @@ function AuctionTab.DrawDetail()
         return
     end
     root.detailIcon:SetTexture(e.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+    root.detailTile:SetQuality(e.quality)
     local name = e.name or ("Item #" .. e.id)
     root.detailName:SetText(Theme.QualityHex(e.quality or 1) .. name .. "|r")
 
@@ -1172,3 +1143,15 @@ end
 AuctionTab.ItemDataArrived = AuctionTab.OnItemLoaded
 
 ns.AuctionSync.OnState = AuctionTab.DrawSync
+
+Theme.OnChange(function()
+    if not root then
+        return
+    end
+    for _, row in ipairs(root.rows or {}) do
+        row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
+    end
+    if root:IsShown() then
+        AuctionTab.DrawList()
+    end
+end)

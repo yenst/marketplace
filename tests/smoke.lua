@@ -1126,6 +1126,57 @@ do
     ns.GuildTab.Update()
     flush()
     assert(ns.guildTab.shown, "re-enabling guildTab restores Guild window tab")
+
+    -- EllesmereUI Skinning API integration: registering, live looks updates, and
+    -- delegating widgets to the facade S.
+    local skinCalls = {}
+    local looksCb
+    local accentR, accentG, accentB = 0.86, 0.65, 0.50
+    local mockSkin = {
+        apiVersion = 4,
+        Shell = function(f, opts) skinCalls.Shell = (skinCalls.Shell or 0) + 1; assert(opts and opts.bottomBar == ns.W.FOOTER_BAR_HEIGHT) end,
+        Panel = function(f, opts) skinCalls.Panel = (skinCalls.Panel or 0) + 1 end,
+        Button = function(b, keep) skinCalls.Button = (skinCalls.Button or 0) + 1; if keep then skinCalls.ButtonKeep = keep end end,
+        Dropdown = function(d) skinCalls.Dropdown = (skinCalls.Dropdown or 0) + 1 end,
+        EditBox = function(e) skinCalls.EditBox = (skinCalls.EditBox or 0) + 1 end,
+        CloseButton = function(c) skinCalls.CloseButton = (skinCalls.CloseButton or 0) + 1 end,
+        GetAccentColor = function() return accentR, accentG, accentB end,
+        GetPanelColor = function() return 0.08, 0.08, 0.08, 0.92 end,
+        GetFont = function() return "Fonts\\CUSTOM.TTF", "OUTLINE" end,
+        OnLooksChanged = function(fn) looksCb = fn end,
+    }
+    _G.EllesmereUI = {
+        RegisterSkin = function(name, fn)
+            assert(name == "Marketplace", "registers skin under addon folder name")
+            fn(mockSkin)
+        end,
+    }
+    ns.Theme.Load()
+    assert(ns.Theme.skin == mockSkin, "Theme.skin set by EllesmereUI.RegisterSkin")
+    assert(ns.Theme.accent[1] == accentR and ns.Theme.font == "Fonts\\CUSTOM.TTF" and ns.Theme.fontFlags == "OUTLINE",
+        "Theme reads accent and font from skin facade")
+
+    local testWin = ns.W.Window("MarketplaceSkinTestWindow", 300, 200, "Test")
+    local testPanel = ns.W.Panel(testWin, "inset")
+    local testBtn = ns.W.Button(testPanel, "Go", 80, 22, function() end, { icon = "Interface\\Icons\\INV_Misc_Bag_10" })
+    local testDrop = ns.W.DropdownButton(testPanel, "Pick", 120, function() end)
+    local testIconBtn = ns.W.IconButton(testPanel, 32, "Interface\\Icons\\INV_Misc_Bag_10", "B", nil, function() end)
+    local testSearch = ns.W.SearchBox(testPanel, 120, "Find", function() end)
+    local testTile = ns.W.IconTile(testPanel, 36)
+    testTile:SetQuality(4)
+    testTile:SetQuality(1)
+    assert(skinCalls.Shell == 1 and skinCalls.CloseButton == 1, "W.Window delegates Shell and CloseButton to EUI")
+    assert(skinCalls.Panel == 1, "W.Panel delegates inset panel to EUI")
+    assert(skinCalls.Button == 2 and skinCalls.ButtonKeep and skinCalls.ButtonKeep[1] == "icon",
+        "W.Button and W.IconButton delegate to EUI with icon keepKeys")
+    assert(skinCalls.Dropdown == 1 and skinCalls.EditBox == 1, "W.DropdownButton and W.SearchBox delegate to EUI")
+
+    -- Live accent change propagates through OnLooksChanged.
+    accentR, accentG, accentB = 0.05, 0.82, 0.62
+    looksCb()
+    assert(ns.Theme.accent[2] == 0.82, "OnLooksChanged updates Theme.accent live")
+    assert(testWin.title.text:find("0dd19e", 1, true), "window title accent updates live")
+    assert(testBtn and testDrop and testIconBtn and testSearch and testTile, "skinned test widgets created")
 end
 
 print("smoke test passed")

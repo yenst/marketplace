@@ -24,13 +24,13 @@ local function attachTooltip(widget, title, body)
     if not body then
         return
     end
-    widget:SetScript("OnEnter", function(self)
+    widget:HookScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText(title, 1, 1, 1)
         GameTooltip:AddLine(body, nil, nil, nil, true)
         GameTooltip:Show()
     end)
-    widget:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    widget:HookScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
 -- Widget builders -----------------------------------------------------------
@@ -59,6 +59,10 @@ local function wireCheckbox(cb, label, getFunc, setFunc, tooltip)
         SettingsPanel.Refresh()
     end)
     attachTooltip(cb, label, tooltip)
+    local S = ns.Theme and ns.Theme.skin
+    if S and S.Checkbox then
+        S.Checkbox(cb)
+    end
     refreshers[#refreshers + 1] = sync
     sync()
 end
@@ -88,28 +92,19 @@ local function makeDropdown(label, choices, getFunc, setFunc, tooltip)
     lbl:SetPoint("LEFT", 0, 0)
     lbl:SetText(label .. ":")
 
-    local btn = CreateFrame("Button", nil, container, "BackdropTemplate")
-    btn:SetSize(160, 20)
-    btn:SetPoint("LEFT", lbl, "RIGHT", 8, 0)
-    btn:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
-    btn:SetBackdropColor(0.1, 0.1, 0.1, 0.8)
-    btn:SetBackdropBorderColor(0.4, 0.4, 0.4, 1)
-
-    local btnText = btn:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    btnText:SetPoint("CENTER")
-
+    local btn
     local function sync()
         local cur = getFunc()
         for _, c in ipairs(choices) do
             if c.value == cur then
-                btnText:SetText(c.label)
+                btn:SetLabel(c.label)
                 return
             end
         end
-        btnText:SetText(choices[1] and choices[1].label or "?")
+        btn:SetLabel(choices[1] and choices[1].label or "?")
     end
 
-    btn:SetScript("OnClick", function()
+    btn = ns.W.DropdownButton(container, "", 168, function()
         local cur = getFunc()
         for i, c in ipairs(choices) do
             if c.value == cur then
@@ -124,7 +119,8 @@ local function makeDropdown(label, choices, getFunc, setFunc, tooltip)
             sync()
         end
     end)
-    btn:SetScript("OnShow", sync)
+    btn:SetPoint("LEFT", lbl, "RIGHT", 8, 0)
+    btn:HookScript("OnShow", sync)
     attachTooltip(btn, label, tooltip)
     refreshers[#refreshers + 1] = sync
     sync()
@@ -144,6 +140,13 @@ local function makeActionButton(label, width, anchor, onClick, tooltip)
     end
     btn:SetText(label)
     btn:SetScript("OnClick", onClick)
+    local S = ns.Theme and ns.Theme.skin
+    if S and S.Button then
+        S.Button(btn)
+        if S.WhiteButtonLabel then
+            S.WhiteButtonLabel(btn)
+        end
+    end
     attachTooltip(btn, label, tooltip)
     return btn
 end

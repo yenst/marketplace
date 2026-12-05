@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.17
+
+- UI polish & EllesmereUI Skinning API integration:
+  - Registered with `EllesmereUI.RegisterSkin("Marketplace", ...)` and `OnLooksChanged` so the window backdrop, borders, buttons, dropdowns, inputs, close button, accent color, and UI font match your live EllesmereUI theme automatically (and can be toggled per addon under **Blizzard Skins+ → Window Skins → Third-Party Addons**).
+  - Replaced `BackdropTemplate` with crisp 1-physical-pixel 4-strip borders and neutral dark surfaces across standalone and skinned modes, added item-rarity borders on selected recipe, reagent, and Auction House detail tiles, upgraded dropdown arrows and close glyphs, and switched to slim 4px trackless scrollbars.
+
 ## 0.1.16
 
 - Fixed `script ran too long` crashes on large Auctionator databases during guild AH sync (`CHAT_MSG_ADDON`):

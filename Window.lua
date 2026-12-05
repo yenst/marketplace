@@ -248,19 +248,9 @@ end
 local function hoverTexture(parent)
     local t = parent:CreateTexture(nil, "BACKGROUND")
     t:SetAllPoints()
-    t:SetColorTexture(1, 1, 1, 0.04)
+    t:SetColorTexture(1, 1, 1, 0.05)
     t:Hide()
     return t
-end
-
-local function iconTile(parent, size)
-    local tile = W.Panel(parent, Theme.bgRaised)
-    tile:SetSize(size, size)
-    tile.icon = tile:CreateTexture(nil, "ARTWORK")
-    tile.icon:SetPoint("TOPLEFT", 1, -1)
-    tile.icon:SetPoint("BOTTOMRIGHT", -1, 1)
-    tile.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
-    return tile
 end
 
 -- Opens a tell to name with a request for the recipe in it. Newer clients
@@ -375,25 +365,25 @@ end
 -- Layout --------------------------------------------------------------------
 
 local function buildHeader()
-    local tile = iconTile(frame.browse, 42)
-    tile:SetPoint("TOPLEFT", PAD, -42)
+    local tile = W.IconTile(frame.browse, 42)
+    tile:SetPoint("TOPLEFT", PAD, -40)
     frame.headIcon = tile.icon
     frame.headTitle = W.Text(frame.browse, 15)
     frame.headTitle:SetPoint("TOPLEFT", tile, "TOPRIGHT", 12, -2)
 
-    local bar = W.Panel(frame.browse, { 0.02, 0.03, 0.04, 1 })
+    local bar = W.Panel(frame.browse, "input")
     bar:SetSize(300, 16)
     bar:SetPoint("BOTTOMLEFT", tile, "BOTTOMRIGHT", 12, 0)
     frame.barFill = bar:CreateTexture(nil, "ARTWORK")
     frame.barFill:SetPoint("TOPLEFT", 1, -1)
     frame.barFill:SetPoint("BOTTOMLEFT", 1, 1)
-    frame.barFill:SetColorTexture(0.18, 0.48, 0.29, 1)
+    frame.barFill:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.55)
     frame.barText = W.Text(bar, 11, Theme.text, "CENTER")
     frame.barText:SetPoint("CENTER")
 
     local line = W.Line(frame.browse)
-    line:SetPoint("TOPLEFT", PAD, -94)
-    line:SetPoint("TOPRIGHT", -PAD, -94)
+    line:SetPoint("TOPLEFT", PAD, -92)
+    line:SetPoint("TOPRIGHT", -PAD, -92)
 end
 
 local function hideMenus()
@@ -430,21 +420,8 @@ local function setSort(key)
     Window.Refresh()
 end
 
-local function dropdownButton(parent, label, width, onClick)
-    local button = W.Button(parent, label, width, 24, onClick)
-    button.text:ClearAllPoints()
-    button.text:SetPoint("LEFT", 10, 0)
-    button.text:SetPoint("RIGHT", -22, 0)
-    button.text:SetJustifyH("LEFT")
-    local arrow = button:CreateTexture(nil, "ARTWORK")
-    arrow:SetSize(14, 14)
-    arrow:SetPoint("RIGHT", -6, 0)
-    arrow:SetTexture("Interface\\Buttons\\Arrow-Down-Up")
-    return button
-end
-
 local function buildMemberMenu()
-    local menu = W.Panel(frame.browse, { 0.04, 0.06, 0.08, 1 })
+    local menu = W.Panel(frame.browse, "popup")
     menu:SetSize(220, MEMBER_ROWS * ROW_HEIGHT + 8)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:EnableMouse(true)
@@ -489,7 +466,7 @@ local function buildMemberMenu()
 end
 
 local function buildSortMenu()
-    local menu = W.Panel(frame.browse, { 0.04, 0.06, 0.08, 1 })
+    local menu = W.Panel(frame.browse, "popup")
     menu:SetSize(SORT_MENU_WIDTH, #Data.SORTS * ROW_HEIGHT + 8)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:EnableMouse(true)
@@ -531,14 +508,14 @@ local function buildFilters()
     frame.search:HookScript("OnEditFocusGained", hideMenus)
 
     -- Member filter: only one guildmate's patterns.
-    frame.member = dropdownButton(frame.browse, "All members", DROPDOWN_WIDTH, function()
+    frame.member = W.DropdownButton(frame.browse, "All members", DROPDOWN_WIDTH, function()
         Window.ToggleMemberMenu()
     end)
     frame.member:SetPoint("LEFT", frame.search, "RIGHT", 8, 0)
     buildMemberMenu()
 
     -- Sort order for recipes within each group.
-    frame.sort = dropdownButton(frame.browse, "Sort: Name", DROPDOWN_WIDTH, function()
+    frame.sort = W.DropdownButton(frame.browse, "Sort: Name", DROPDOWN_WIDTH, function()
         Window.ToggleSortMenu()
     end)
     frame.sort:SetPoint("LEFT", frame.member, "RIGHT", 8, 0)
@@ -683,7 +660,7 @@ local function buildListHeader(list)
 end
 
 local function buildList()
-    local list = W.Panel(frame.browse, { 0.04, 0.06, 0.08, 1 })
+    local list = W.Panel(frame.browse, "inset")
     list:SetPoint("TOPLEFT", PAD, -LIST_TOP)
     list:SetPoint("TOPRIGHT", -PAD, -LIST_TOP)
     list:SetHeight(LIST_HEIGHT)
@@ -713,7 +690,7 @@ local function buildList()
 end
 
 local function buildDetailHeader(left)
-    local tile = iconTile(left, 40)
+    local tile = W.IconTile(left, 40)
     tile:SetPoint("TOPLEFT")
     tile:EnableMouse(true)
     tile:SetScript("OnEnter", function(self)
@@ -784,11 +761,11 @@ local function buildReagentSlots(left, anchor)
 
     frame.reagents = {}
     for i = 1, REAGENT_SLOTS do
-        local slot = W.Panel(left, { 0.04, 0.06, 0.08, 1 })
+        local slot = W.Panel(left, "inset")
         slot:SetSize(204, 34)
         local col, rowIndex = (i - 1) % 2, math.floor((i - 1) / 2)
         slot:SetPoint("TOPLEFT", label, "BOTTOMLEFT", col * 212, -6 - rowIndex * REAGENT_ROW)
-        slot.tile = iconTile(slot, 34)
+        slot.tile = W.IconTile(slot, 34)
         slot.tile:SetPoint("LEFT")
         slot.count = W.Text(slot.tile, 10, Theme.text, "RIGHT")
         W.SetFont(slot.count, 10, "OUTLINE")
@@ -820,7 +797,7 @@ end
 local function buildCostTiles(left)
     frame.stats = {}
     for i, key in ipairs({ "mats", "short", "sells" }) do
-        local tile = W.Panel(left, { 0.04, 0.06, 0.08, 1 })
+        local tile = W.Panel(left, "inset")
         tile:SetSize(STAT_WIDTH, 34)
         tile.icon = tile:CreateTexture(nil, "ARTWORK")
         tile.icon:SetSize(24, 24)
@@ -987,11 +964,11 @@ local function buildDetail()
 end
 
 local function buildFooter()
-    local line = W.Line(frame.browse, Theme.border)
-    line:SetPoint("BOTTOMLEFT", 0, 26)
-    line:SetPoint("BOTTOMRIGHT", 0, 26)
+    local line = W.Line(frame.browse, Theme.hairline)
+    line:SetPoint("BOTTOMLEFT", 0, W.FOOTER_BAR_HEIGHT)
+    line:SetPoint("BOTTOMRIGHT", 0, W.FOOTER_BAR_HEIGHT)
     frame.footer = W.Text(frame.browse, 11, Theme.muted)
-    frame.footer:SetPoint("BOTTOMLEFT", 12, 8)
+    frame.footer:SetPoint("BOTTOMLEFT", 12, 7)
     -- Compares with the guild now; how it went is written next to it.
     frame.refresh = W.Button(frame.browse, "Refresh", 64, 18, function()
         ns.Sync.RequestLatest()
@@ -1029,7 +1006,7 @@ local function buildTabs()
             hideMenus()
             Window.Refresh()
         end)
-        tab:SetPoint("TOPLEFT", frame, "TOPRIGHT", -1, -48 - (i - 1) * (TAB_SIZE + 4) - (i > 1 and 6 or 0))
+        tab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 2, -40 - (i - 1) * (TAB_SIZE + 4) - (i > 1 and 6 or 0))
         tab:Hide()
         frame.tabs[i] = tab
     end
@@ -1106,7 +1083,7 @@ local function drawTabs()
         end
         frame.ahTab:SetShown(showAH)
         frame.ahTab:ClearAllPoints()
-        frame.ahTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", -1, -48 - shown * (TAB_SIZE + 4) - 16)
+        frame.ahTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 2, -40 - shown * (TAB_SIZE + 4) - 16)
         frame.ahTab:SetSelected(state.view == "ah")
     end
 end
@@ -1328,6 +1305,7 @@ local function drawReagents(recipe, meta)
             local line = cost.lines[i]
             slot.itemID = id
             slot.tile.icon:SetTexture(itemIcon(id))
+            slot.tile:SetQuality(itemQuality(id))
             slot.count:SetText(have .. "/" .. need)
             slot.count:SetTextColor(unpack(have >= need and Theme.text or Theme.bad))
             slot.name:SetText(itemName(id) or "…")
@@ -1444,6 +1422,7 @@ function Window.DrawDetail()
     local meta = ns.Scanner.Meta(recipe.id) or {}
     local quality = meta.item and itemQuality(meta.item)
     frame.selIcon:SetTexture((meta.item and itemIcon(meta.item)) or meta.icon)
+    frame.selTile:SetQuality(quality)
     setStar(frame.favorite.star, ns.db.favorites[recipe.id] == true)
     frame.selName:SetText(Theme.QualityHex(quality or 1) .. (meta.name or ("Recipe " .. recipe.id)) .. "|r")
     frame.selSub:SetText(recipe.profName .. (recipe.catName ~= "Other" and (" · " .. recipe.catName) or ""))
@@ -1707,4 +1686,20 @@ end
 ns.OnRefresh(function()
     model.builtAt = nil
     Window.Refresh()
+end)
+
+Theme.OnChange(function()
+    if not frame then
+        return
+    end
+    if frame.barFill then
+        frame.barFill:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.55)
+    end
+    for _, row in ipairs(frame.rows or {}) do
+        row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
+        row.sign:SetTextColor(unpack(Theme.accent))
+    end
+    if frame:IsShown() then
+        Window.Refresh()
+    end
 end)
