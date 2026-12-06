@@ -266,20 +266,30 @@ local function noteRosterSelf()
     end
 end
 
+local function attachAuctionator(onScan)
+    if not ns.AH then
+        return
+    end
+    if ns.AH.HookScans then
+        ns.AH.HookScans(onScan)
+    end
+    if ns.AH.RepairDatabaseAsync then
+        ns.AH.RepairDatabaseAsync()
+    end
+end
+
 function handlers.PLAYER_LOGIN()
     loadCharacter()
     fixRealm()
     noteGuild()
     noteRosterSelf()
     ns.Theme.Load()
-    if ns.AH and ns.AH.HookScans then
-        ns.AH.HookScans(function(_, isFull)
-            ns.Refresh()
-            if isFull and ns.AuctionSync then
-                ns.AuctionSync.AnnounceScan()
-            end
-        end)
-    end
+    attachAuctionator(function(_, isFull)
+        ns.Refresh()
+        if isFull and ns.AuctionSync then
+            ns.AuctionSync.AnnounceScan()
+        end
+    end)
     if ns.Minimap then ns.Minimap.Init() end
     if ns.GuildTab then ns.GuildTab.Init() end
     if ns.SettingsPanel then ns.SettingsPanel.Init() end
@@ -324,15 +334,11 @@ end
 
 function handlers.PLAYER_ENTERING_WORLD()
     fixRealm()
-    if ns.AH and ns.AH.HookScans then
-        ns.AH.HookScans()
-    end
+    attachAuctionator()
 end
 
 function handlers.AUCTION_HOUSE_SHOW()
-    if ns.AH and ns.AH.HookScans then
-        ns.AH.HookScans()
-    end
+    attachAuctionator()
 end
 
 function handlers.PLAYER_GUILD_UPDATE()

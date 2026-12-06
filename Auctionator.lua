@@ -14,6 +14,7 @@ local SCAN_DEBOUNCE = 2
 local READ_BATCH = 200
 local MERGE_BATCH = 400
 local SANITIZE_BATCH = 400
+local REPAIR_BATCH = 400
 local IMPORT_BATCH = 40
 local SLICE_BUDGET_MS = 1.5
 local BG_SLICE_DELAY = 0.02
@@ -507,21 +508,155 @@ end
 -- Returns importedCount, skippedCount.
 local importing = false
 local ignoreUpdatesUntil = 0
+local repairedDB = nil
+local activeRepair = nil
+
+-- Auctionator stores history day keys as strings (e.g. "2517") and sorts them
+-- directly in GetPriceHistory. Earlier Marketplace builds wrote numeric day
+-- keys during historical imports, which breaks table.sort with mixed types.
+local function repairDayTable(tbl, merge)
+    if type(tbl) ~= "table" then
+        return false
+    end
+    local numKeys
+    for k in pairs(tbl) do
+        if type(k) == "number" then
+            numKeys = numKeys or {}
+            numKeys[#numKeys + 1] = k
+        end
+    end
+    if not numKeys then
+        return false
+    end
+    for _, k in ipairs(numKeys) do
+        local v = tbl[k]
+        tbl[k] = nil
+        local sk = tostring(k)
+        local cur = tbl[sk]
+        if cur == nil then
+            tbl[sk] = v
+        elseif type(cur) == "number" and type(v) == "number" then
+            tbl[sk] = merge(cur, v)
+        end
+    end
+    return true
+end
+
+local function repairEntry(entry)
+    if type(entry) ~= "table" then
+        return false
+    end
+    local fixedL = repairDayTable(entry.l, math.min)
+    local fixedH = repairDayTable(entry.h, math.max)
+    local fixedA = repairDayTable(entry.a, math.max)
+    return fixedL or fixedH or fixedA
+end
+
+-- Normalizes any numeric history day keys in Auctionator's active realm DB to
+-- string keys so Auctionator's GetPriceHistory sort never sees mixed key types.
+-- Returns the number of entries repaired.
+function AH.RepairDatabase()
+    local db = databaseTable()
+    if not db then
+        return 0
+    end
+    local repaired = 0
+    for _, entry in pairs(db) do
+        if repairEntry(entry) then
+            repaired = repaired + 1
+        end
+    end
+    repairedDB = db
+    return repaired
+end
+
+local function finishRepairJob(job)
+    if activeRepair == job then
+        activeRepair = nil
+    end
+    repairedDB = job.db
+    local cbs = job.callbacks
+    job.callbacks = {}
+    for _, cb in ipairs(cbs) do
+        cb(job.repaired)
+    end
+end
+
+-- Time-sliced variant of AH.RepairDatabase: runs once per active DB table
+-- across frames (<= SLICE_BUDGET_MS per frame), pausing while in combat.
+function AH.RepairDatabaseAsync(onDone)
+    local db = databaseTable()
+    if not db or repairedDB == db then
+        if onDone then onDone(0) end
+        return
+    end
+    if not (C_Timer and C_Timer.After) then
+        local repaired = AH.RepairDatabase()
+        if onDone then onDone(repaired) end
+        return
+    end
+    if activeRepair and activeRepair.db == db then
+        if onDone then
+            activeRepair.callbacks[#activeRepair.callbacks + 1] = onDone
+        end
+        return
+    end
+    local job = {
+        db = db,
+        cursor = nil,
+        repaired = 0,
+        callbacks = onDone and { onDone } or {},
+    }
+    activeRepair = job
+
+    local function step()
+        if InCombatLockdown and InCombatLockdown() then
+            C_Timer.After(COMBAT_RETRY_WAIT, step)
+            return
+        end
+        if job.cursor ~= nil and db[job.cursor] == nil then
+            job.cursor = nil
+        end
+        local startMs = debugprofilestop and debugprofilestop() or nil
+        local done = 0
+        while done < REPAIR_BATCH do
+            local key, entry = next(db, job.cursor)
+            job.cursor = key
+            if key == nil then
+                finishRepairJob(job)
+                return
+            end
+            if repairEntry(entry) then
+                job.repaired = job.repaired + 1
+            end
+            done = done + 1
+            if startMs and done % 40 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
+                break
+            end
+        end
+        C_Timer.After(0, step)
+    end
+
+    step()
+end
 
 local function writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay)
     if importDay == todayDay and dbObj and type(dbObj.SetPrice) == "function" then
         local ok = pcall(dbObj.SetPrice, dbObj, key, price)
         if ok then
+            repairEntry(db[key])
             return true
         end
     end
+    local dayKey = tostring(importDay)
     local entry = type(db[key]) == "table" and db[key] or { m = price, h = {}, l = {}, a = {} }
+    repairEntry(entry)
     entry.m = price
     entry.l = type(entry.l) == "table" and entry.l or {}
     entry.h = type(entry.h) == "table" and entry.h or {}
     entry.a = type(entry.a) == "table" and entry.a or {}
-    entry.l[importDay] = entry.l[importDay] and math.min(entry.l[importDay], price) or price
-    entry.h[importDay] = entry.h[importDay] and math.max(entry.h[importDay], price) or price
+    entry.l[dayKey] = entry.l[dayKey] and math.min(entry.l[dayKey], price) or price
+    entry.h[dayKey] = entry.h[dayKey] and math.max(entry.h[dayKey], price) or price
     db[key] = entry
     return true
 end

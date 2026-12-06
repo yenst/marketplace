@@ -785,8 +785,8 @@ test("AH.ImportSnapshot saves to MarketplaceDB and merges into Auctionator safel
     local todayDay = math.floor((time() - day0) / 86400)
     local setPriceCalls = {}
     local rawDB = {
-        ["100"] = { m = 5000, l = { [todayDay + 1] = 5000 }, h = { [todayDay + 1] = 5000 } }, -- strictly newer local day
-        ["200"] = { m = 1000, l = { [todayDay - 2] = 1000 }, h = { [todayDay - 2] = 1000 } }, -- older local day
+        ["100"] = { m = 5000, l = { [tostring(todayDay + 1)] = 5000 }, h = { [tostring(todayDay + 1)] = 5000 } }, -- strictly newer local day
+        ["200"] = { m = 1000, l = { [tostring(todayDay - 2)] = 1000 }, h = { [tostring(todayDay - 2)] = 1000 } }, -- older local day
     }
     _G.Auctionator = {
         Constants = { SCAN_DAY_0 = day0 },
@@ -795,7 +795,7 @@ test("AH.ImportSnapshot saves to MarketplaceDB and merges into Auctionator safel
             db = rawDB,
             SetPrice = function(self, key, price)
                 setPriceCalls[key] = price
-                self.db[key] = { m = price, l = { [todayDay] = price }, h = { [todayDay] = price } }
+                self.db[key] = { m = price, l = { [tostring(todayDay)] = price }, h = { [tostring(todayDay)] = price } }
             end,
         },
     }
@@ -807,14 +807,24 @@ test("AH.ImportSnapshot saves to MarketplaceDB and merges into Auctionator safel
     eq(setPriceCalls["200"], 3500, "item 200 imported via SetPrice")
     eq(setPriceCalls["300"], 8000, "item 300 added via SetPrice")
 
-    -- Historical (yesterday) import writes directly with yesterday's day index instead of SetPrice.
+    -- Historical (yesterday) import writes directly with yesterday's string day key
+    -- instead of SetPrice, matching Auctionator's key type so GetPriceHistory can sort.
     setPriceCalls = {}
     local yesterdayTs = nowTs - 86400
+    local yesterdayKey = tostring(todayDay - 1)
+    rawDB["400"] = { m = 900, l = { [tostring(todayDay - 5)] = 900 }, h = { [tostring(todayDay - 5)] = 900 }, a = {} }
     local yCount, yImported = ns.AH.ImportSnapshot({ [400] = 1234 }, yesterdayTs, "Bob")
     eq(yCount, 1); eq(yImported, 1)
     eq(setPriceCalls["400"], nil, "historical import does not stamp today via SetPrice")
     eq(rawDB["400"].m, 1234)
-    eq(rawDB["400"].l[todayDay - 1], 1234, "historical day preserved")
+    eq(rawDB["400"].l[yesterdayKey], 1234, "historical day stored under string key")
+    eq(rawDB["400"].h[yesterdayKey], 1234, "historical high stored under string key")
+    eq(rawDB["400"].l[todayDay - 1], nil, "no numeric day key written to l")
+    eq(rawDB["400"].h[todayDay - 1], nil, "no numeric day key written to h")
+    local days = {}
+    for k in pairs(rawDB["400"].h) do days[#days + 1] = k end
+    table.sort(days, function(a, b) return a > b end)
+    eq(#days, 2, "Auctionator GetPriceHistory sort succeeds across local and imported days")
 
     -- Without Auctionator loaded, guild snapshot still powers AH.Available and AH.AuctionPrice.
     _G.Auctionator = nil
@@ -1192,6 +1202,69 @@ test("AuctionSync guards combat, skips sync DB reads in CHAT_MSG_ADDON, and supp
         prevA, prevDB, prevRealm, prevGuild, prevTimer, prevCombat, prevSend, prevSelf
     ns.AuctionSync.Reset()
     ns.AH.MarkDirty()
+end)
+
+test("AH.RepairDatabase and RepairDatabaseAsync normalize numeric Auctionator history day keys", function()
+    local prevA, prevTimer, prevCombat = _G.Auctionator, _G.C_Timer, _G.InCombatLockdown
+    local rawDB = {
+        __dbversion = 7,
+        -- Mixed string + numeric keys (the exact condition that crashes Auctionator's GetPriceHistory).
+        ["100"] = { m = 2000, l = { ["2517"] = 1800, [2528] = 2000 }, h = { ["2517"] = 2200, [2528] = 2000 }, a = { [2528] = 4 } },
+        -- Overlapping numeric + string key on the same day merges min for l and max for h/a.
+        ["200"] = { m = 1500, l = { ["2528"] = 1600, [2528] = 1400 }, h = { ["2528"] = 1600, [2528] = 1900 }, a = { ["2528"] = 2, [2528] = 5 } },
+        -- Clean entry untouched.
+        ["300"] = { m = 500, l = { ["2520"] = 500 }, h = { ["2520"] = 500 }, a = { ["2520"] = 1 } },
+    }
+    _G.Auctionator = { Database = { db = rawDB } }
+
+    local repaired = ns.AH.RepairDatabase()
+    eq(repaired, 2, "repaired both corrupted entries")
+    eq(rawDB["100"].l[2528], nil, "numeric key removed from l")
+    eq(rawDB["100"].h[2528], nil, "numeric key removed from h")
+    eq(rawDB["100"].a[2528], nil, "numeric key removed from a")
+    eq(rawDB["100"].l["2528"], 2000, "moved l value to string key")
+    eq(rawDB["100"].h["2528"], 2000, "moved h value to string key")
+    eq(rawDB["100"].a["2528"], 4, "moved a value to string key")
+    eq(rawDB["200"].l["2528"], 1400, "merged l keeps lower price")
+    eq(rawDB["200"].h["2528"], 1900, "merged h keeps higher price")
+    eq(rawDB["200"].a["2528"], 5, "merged a keeps higher count")
+
+    local days = {}
+    for k in pairs(rawDB["100"].h) do days[#days + 1] = k end
+    table.sort(days, function(a, b) return a > b end)
+    eq(days[1], "2528"); eq(days[2], "2517")
+
+    -- Async repair time-slices large DBs, pauses in combat, and runs only once per DB table.
+    local bigDB = {}
+    for i = 1, 500 do
+        bigDB[tostring(i)] = { m = 100, l = { [2528] = 100 }, h = { [2528] = 100 } }
+    end
+    _G.Auctionator = { Database = { db = bigDB } }
+    local queue = {}
+    _G.C_Timer = { After = function(_, fn) queue[#queue + 1] = fn end }
+    _G.InCombatLockdown = function() return true end
+
+    local asyncCount
+    ns.AH.RepairDatabaseAsync(function(n) asyncCount = n end)
+    eq(asyncCount, nil, "paused while in combat")
+    eq(#queue, 1, "scheduled combat retry")
+
+    _G.InCombatLockdown = function() return false end
+    local steps = 0
+    while #queue > 0 do
+        steps = steps + 1
+        table.remove(queue, 1)()
+    end
+    assert(steps >= 2, "large DB repaired across multiple frames")
+    eq(asyncCount, 500, "all 500 entries repaired asynchronously")
+    eq(bigDB["500"].h["2528"], 100); eq(bigDB["500"].h[2528], nil)
+
+    local secondCount
+    ns.AH.RepairDatabaseAsync(function(n) secondCount = n end)
+    eq(secondCount, 0, "already-repaired DB is skipped on subsequent calls")
+    eq(#queue, 0, "no extra timers queued for already-repaired DB")
+
+    _G.Auctionator, _G.C_Timer, _G.InCombatLockdown = prevA, prevTimer, prevCombat
 end)
 
 print(passed .. " passed, " .. failed .. " failed")

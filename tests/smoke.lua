@@ -893,8 +893,8 @@ do
     local day0 = 1577826000
     local todayDay = math.floor((time() - day0) / 86400)
     local ahDB = {
-        ["2592"] = { m = 1500, l = { [todayDay - 2] = 1500 }, h = { [todayDay - 2] = 1500 } },
-        ["6887"] = { m = 4000, l = { [todayDay - 2] = 4000 }, h = { [todayDay - 2] = 4000 } },
+        ["2592"] = { m = 1500, l = { [tostring(todayDay - 2)] = 1500 }, h = { [tostring(todayDay - 2)] = 1500 } },
+        ["6887"] = { m = 4000, l = { [tostring(todayDay - 2)] = 4000, [todayDay - 1] = 3900 }, h = { [tostring(todayDay - 2)] = 4000, [todayDay - 1] = 3900 } },
     }
     Auctionator = {
         Constants = { SCAN_DAY_0 = day0 },
@@ -908,11 +908,15 @@ do
         Database = {
             db = ahDB,
             SetPrice = function(self, key, price)
-                self.db[key] = { m = price, l = { [todayDay] = price }, h = { [todayDay] = price } }
+                self.db[key] = { m = price, l = { [tostring(todayDay)] = price }, h = { [tostring(todayDay)] = price } }
             end,
             ProcessScan = function() end,
         },
     }
+    -- Opening the Auction House repairs any legacy numeric day keys in Auctionator's DB.
+    eventFrame.scripts.OnEvent(eventFrame, "AUCTION_HOUSE_SHOW")
+    assert(ahDB["6887"].h[todayDay - 1] == nil and ahDB["6887"].h[tostring(todayDay - 1)] == 3900,
+        "AUCTION_HOUSE_SHOW repairs numeric Auctionator history day keys")
     GetItemInfoInstant = function(id)
         if id == 6887 then return id, "Consumable", "Food", "", 133899, 0, 5 end
         return id, "Trade Goods", "Cloth", "", 132911, 7, 5

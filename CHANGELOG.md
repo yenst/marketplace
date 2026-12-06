@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.18
+
+- Fixed Auctionator `attempt to compare string with number` error in `Database/Mixin.lua` (`GetPriceHistory`) when selecting items on the Selling tab:
+  - Historical guild snapshot imports now write Auctionator history day keys as strings (`tostring(day)`) instead of numbers, matching Auctionator's own database format.
+  - Added an automatic, time-sliced startup/AH-open repair pass that converts any previously written numeric day keys in Auctionator's `l`/`h`/`a` history tables back to string keys (merging min/max values if both exist).
+
 ## 0.1.17
 
 - UI polish & EllesmereUI Skinning API integration:
