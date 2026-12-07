@@ -13,23 +13,25 @@ local HEADER_TOP = -40
 local CONTROLS_TOP = -102
 local LIST_TOP = -132
 local BOTTOM_PAD = 36
-local ROSTER_WIDTH = 446
+local ROSTER_WIDTH = 456
 local COLUMN_GAP = 12
 local SETTINGS_LEFT = PAD + ROSTER_WIDTH + COLUMN_GAP
 local SETTINGS_INNER_PAD = 12
 local LIST_HEADER_HEIGHT = 20
 local ROW_HEIGHT = 24
 local ROWS = 20
-local SEARCH_WIDTH = 198
+local SEARCH_WIDTH = 208
 local ONLINE_WIDTH = 98
 local MISSING_WIDTH = 114
 local SETTING_ROW_HEIGHT = 22
 local SECTION_GAP = 10
-local DROPDOWN_WIDTH = 154
-local ACTION_WIDTH = 121
+local DROPDOWN_WIDTH = 148
+local ACTION_WIDTH = 116
 local ACTION_GAP = 8
 local MENU_ROW_HEIGHT = 20
-local MENU_WIDTH = 162
+local MENU_WIDTH = 156
+local NAME_ALPHA = { missing = 0.75, missing_offline = 0.55 }
+local STATUS_ALPHA = { missing = 0.65, missing_offline = 0.45 }
 
 local root, callbacks
 local state = { query = "", onlineOnly = false, showMissing = false, offset = 0 }
@@ -172,7 +174,7 @@ local function buildRosterFilters()
     root.missingToggle:SetPoint("LEFT", root.onlineToggle, "RIGHT", 10, 0)
     W.Tooltip(root.missingToggle, function(tip)
         tip:AddLine("Show missing")
-        tip:AddLine("Include online guildmates who haven't been seen running Marketplace yet.", 1, 1, 1, true)
+        tip:AddLine("Include all guildmates who haven't been seen running Marketplace yet.", 1, 1, 1, true)
     end)
 end
 
@@ -211,6 +213,9 @@ local function showMemberTooltip(row)
         GameTooltip:AddLine("Online · synced earlier (addon not heard this session)", 0.8, 0.8, 0.8, true)
     elseif u.status == "missing" then
         GameTooltip:AddLine("Online · Marketplace not detected", 0.65, 0.65, 0.65)
+    elseif u.status == "missing_offline" then
+        local seen = u.lastOnline and (" · last online " .. Data.Ago(u.lastOnline) .. " ago") or ""
+        GameTooltip:AddLine("Offline · Marketplace not detected" .. seen, 0.55, 0.55, 0.55)
     else
         GameTooltip:AddLine("Offline · synced with Marketplace", 0.65, 0.65, 0.65)
     end
@@ -248,14 +253,14 @@ local function buildRosterRow(list, index)
 
     row.name = W.Text(row, 12)
     row.name:SetPoint("LEFT", 36, 0)
-    row.name:SetWidth(126)
+    row.name:SetWidth(156)
 
     row.status = W.Text(row, 11, Theme.muted, "RIGHT")
     row.status:SetWidth(76)
     row.status:SetPoint("RIGHT", -6, 0)
 
     row.profs = W.Text(row, 11, Theme.muted)
-    row.profs:SetPoint("LEFT", 166, 0)
+    row.profs:SetPoint("LEFT", 196, 0)
     row.profs:SetPoint("RIGHT", row.status, "LEFT", -8, 0)
 
     row:SetScript("OnEnter", function(self)
@@ -292,7 +297,7 @@ local function buildRosterList()
     hMember:SetPoint("LEFT", 38, 0)
     hMember:SetText("Member")
     local hProf = W.Text(header, 11, Theme.muted)
-    hProf:SetPoint("LEFT", 168, 0)
+    hProf:SetPoint("LEFT", 198, 0)
     hProf:SetText("Professions")
     local hStatus = W.Text(header, 11, Theme.muted, "RIGHT")
     hStatus:SetPoint("RIGHT", -18, 0)
@@ -596,7 +601,7 @@ local function drawRow(row, u, now)
 
     row.name:SetText(u.name)
     row.name:SetTextColor(unpack((onlineState and u.hasAddon) and classColor(u.class) or Theme.muted))
-    row.name:SetAlpha(u.status == "missing" and 0.7 or 1)
+    row.name:SetAlpha(NAME_ALPHA[u.status] or 1)
 
     if u.profText ~= "" then
         row.profs:SetText(u.profText)
@@ -620,7 +625,7 @@ local function drawRow(row, u, now)
     else
         row.status:SetText(statusText)
         row.status:SetTextColor(unpack(Theme.muted))
-        row.status:SetAlpha(u.status == "missing" and 0.6 or 0.85)
+        row.status:SetAlpha(STATUS_ALPHA[u.status] or 0.85)
     end
 end
 

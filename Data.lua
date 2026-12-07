@@ -807,7 +807,7 @@ end
 
 -- Guild addon roster -------------------------------------------------------------
 
-local GUILD_USER_ORDER = { you = 0, addon = 1, noaddon = 2, offline = 3, missing = 4 }
+local GUILD_USER_ORDER = { you = 0, addon = 1, noaddon = 2, offline = 3, missing = 4, missing_offline = 5 }
 
 -- "215/300" when maxSkill is known, "215" when only skill is known, else "".
 function Data.FormatSkill(skill, maxSkill)
@@ -944,12 +944,48 @@ local function addSyncedGuildUsers(list, taken, skipPartial, guildByShort, seenB
     end
 end
 
-local function addMissingOnlineUsers(list, taken, roster)
+-- Suppresses full "First Last" entries across synced data, session seen, and
+-- the guild roster when they unambiguously match a partial own character.
+local function buildGuildPartialSkips(partial, guildByShort, seenByShort, roster, taken)
+    if not next(partial) then
+        return {}
+    end
+    local shorts = {}
+    for short in pairs(guildByShort) do shorts[short] = true end
+    for short in pairs(seenByShort) do shorts[short] = true end
+    for short in pairs(roster) do shorts[short] = true end
+
+    local candidates = {}
+    for short in pairs(shorts) do
+        local first = short:match("^(%S+) ")
+        if first and partial[first] and not taken[short] then
+            local r = roster[short]
+            candidates[first] = candidates[first] or {}
+            candidates[first][#candidates[first] + 1] = { short = short, class = r and r.class }
+        end
+    end
+    local skipPartial = {}
+    for first, classes in pairs(partial) do
+        local pool = candidates[first] or {}
+        for _, cls in ipairs(classes) do
+            local matched = findUnambiguousMatch(pool, cls, skipPartial)
+            if matched then
+                skipPartial[matched] = true
+            end
+        end
+    end
+    return skipPartial
+end
+
+local function addMissingUsers(list, taken, skipPartial, roster)
     for short, r in pairs(roster) do
-        if r.online and not taken[short] then
+        if not taken[short] and not skipPartial[short] then
+            local isOnline = r.online == true
             list[#list + 1] = {
                 key = short, name = short, class = r.class,
-                status = "missing", hasAddon = false, active = false, online = true,
+                status = isOnline and "missing" or "missing_offline",
+                hasAddon = false, active = false, online = isOnline,
+                lastOnline = r.lastOnline,
                 professions = {}, profText = "", hasRecipes = false,
             }
             taken[short] = true
@@ -959,8 +995,9 @@ end
 
 -- Guild members and their Marketplace status for the Guild & Settings panel.
 -- Includes everyone seen running Marketplace this session (even with 0
--- professions scanned), previously synced guildmates, and currently online
--- guildmates without Marketplace (status = "missing").
+-- professions scanned), previously synced guildmates, and guild roster members
+-- without Marketplace (status = "missing" when online, "missing_offline" when
+-- offline).
 --   ctx = { own, guildData, roster, seen, trustRoster }
 -- Returns (list, summary) where:
 --   list = { { key, name, class, status, hasAddon, active, online, mine,
@@ -973,9 +1010,9 @@ function Data.GuildUsers(ctx)
     local list, taken, partial = {}, {}, {}
 
     addOwnGuildUsers(list, taken, partial, ctx.own, roster)
-    local skipPartial = buildPartialSkips(partial, ctx.guildData, roster, taken)
+    local skipPartial = buildGuildPartialSkips(partial, guildByShort, seenByShort, roster, taken)
     addSyncedGuildUsers(list, taken, skipPartial, guildByShort, seenByShort, roster, ctx.trustRoster)
-    addMissingOnlineUsers(list, taken, roster)
+    addMissingUsers(list, taken, skipPartial, roster)
     table.sort(list, guildUserSort)
 
     local onlineAddon, onlineTotal, syncedTotal, rosterTotal = 0, 0, 0, 0
@@ -1022,7 +1059,7 @@ function Data.GuildUserStatusText(user, now)
         return "Active"
     elseif user.status == "noaddon" then
         return "Synced"
-    elseif user.status == "missing" then
+    elseif user.status == "missing" or user.status == "missing_offline" then
         return "No addon"
     end
     local ago = user.lastOnline

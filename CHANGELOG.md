@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.20
+
+- WoW Forever `"First Last"` name handling & Guild roster polish:
+  - Extended partial first-name deduplication in the Guild & Settings roster across synced data, session-seen peers, and the guild roster so your own character never appears duplicated as `"No addon"` before its full name is learned.
+  - Widened member name columns in the Guild & Settings roster and the Professions member dropdown to fit longer two-word Forever names cleanly alongside skill levels.
+  - **Show missing** now includes all guildmates without Marketplace (online first, then offline), while **Online only** filters both Marketplace and non-Marketplace members cleanly.
+
 ## 0.1.19
 
 - Added an in-window **Guild & Settings** tab (beaver icon under the Auction House tab on the right edge of the window):

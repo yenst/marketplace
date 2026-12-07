@@ -1314,7 +1314,9 @@ test("Data.GuildUsers classifies active addon users, synced, offline, and missin
     eq(byName["Kael Sun"].status, "offline")
     eq(byName["NoAddonGuy"].status, "missing")
     eq(byName["NoAddonGuy"].hasAddon, false)
-    eq(byName["OfflineNoAddon"], nil, "offline guildmates without Marketplace are not listed")
+    eq(byName["OfflineNoAddon"].status, "missing_offline", "offline guildmates without Marketplace included for Show missing")
+    eq(byName["OfflineNoAddon"].hasAddon, false)
+    eq(byName["OfflineNoAddon"].online, false)
 
     eq(summary.onlineAddon, 3, "Billy Joel + Dan Pal + Newbie")
     eq(summary.syncedTotal, 6, "2 own + Dan + Newbie + Fenna + Kael")
@@ -1322,6 +1324,8 @@ test("Data.GuildUsers classifies active addon users, synced, offline, and missin
 
     local addonOnly = ns.Data.FilterGuildUsers(users, { showMissing = false })
     eq(#addonOnly, 6, "missing users hidden by default")
+    local allWithMissing = ns.Data.FilterGuildUsers(users, { showMissing = true })
+    eq(#allWithMissing, 8, "all 8 guildmates shown when showMissing is enabled (including offline without addon)")
     local onlineWithMissing = ns.Data.FilterGuildUsers(users, { onlineOnly = true, showMissing = true })
     eq(#onlineWithMissing, 5, "all 5 online guildmates shown when showMissing + onlineOnly")
     local searched = ns.Data.FilterGuildUsers(users, { query = "newb" })
@@ -1331,6 +1335,7 @@ test("Data.GuildUsers classifies active addon users, synced, offline, and missin
     eq(ns.Data.GuildUserStatusText(byName["Dan Pal"]), "Active")
     eq(ns.Data.GuildUserStatusText(byName["Fenna Frost"]), "Synced")
     eq(ns.Data.GuildUserStatusText(byName["NoAddonGuy"]), "No addon")
+    eq(ns.Data.GuildUserStatusText(byName["OfflineNoAddon"]), "No addon")
     eq(ns.Data.GuildUserStatusText(byName["Kael Sun"]), "Seen 2d")
 
     -- Duplicate short names (e.g. "Dan Pal" empty + "Dan Pal-Mirage" populated) deterministically prefer populated/newer.
@@ -1340,6 +1345,30 @@ test("Data.GuildUsers classifies active addon users, synced, offline, and missin
     local danEntry
     for _, u in ipairs(deduped) do if u.name == "Dan Pal" then danEntry = u end end
     eq(danEntry.profText, "Cooking 250")
+end)
+
+test("Data.GuildUsers suppresses Forever First Last duplicate for partial own character", function()
+    local users, summary = ns.Data.GuildUsers({
+        own = {
+            { key = "Player-1-A", name = "Billy", class = "WARRIOR", current = true, partial = true, professions = {} },
+        },
+        guildData = {},
+        seen = {},
+        roster = {
+            ["Billy Joel"] = { online = true, class = "WARRIOR" },
+            ["Billy Idol"] = { online = true, class = "MAGE" },
+            ["Jane Doe"] = { online = false, class = "PRIEST", lastOnline = 3600 },
+        },
+        trustRoster = true,
+    })
+    local byName = {}
+    for _, u in ipairs(users) do byName[u.name] = u end
+    assert(byName["Billy"] and byName["Billy"].status == "you", "partial own character present as you")
+    eq(byName["Billy Joel"], nil, "unambiguous First Last match on roster is not duplicated as missing")
+    assert(byName["Billy Idol"] and byName["Billy Idol"].status == "missing", "different-class guildmate sharing first name is kept")
+    assert(byName["Jane Doe"] and byName["Jane Doe"].status == "missing_offline", "offline guildmate without addon kept")
+    eq(summary.onlineAddon, 1)
+    eq(summary.onlineTotal, 2, "Billy + Billy Idol (no double count for Billy Joel)")
 end)
 
 print(passed .. " passed, " .. failed .. " failed")

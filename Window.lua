@@ -427,7 +427,7 @@ end
 
 local function buildMemberMenu()
     local menu = W.Panel(frame.browse, "popup")
-    menu:SetSize(220, MEMBER_ROWS * ROW_HEIGHT + 8)
+    menu:SetSize(252, MEMBER_ROWS * ROW_HEIGHT + 8)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:EnableMouse(true)
     menu:EnableMouseWheel(true)
