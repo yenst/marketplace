@@ -1267,6 +1267,81 @@ test("AH.RepairDatabase and RepairDatabaseAsync normalize numeric Auctionator hi
     _G.Auctionator, _G.C_Timer, _G.InCombatLockdown = prevA, prevTimer, prevCombat
 end)
 
+test("Data.FormatSkill and Data.ProfessionSkillsText format skills without recipe counts", function()
+    eq(ns.Data.FormatSkill(215, 300), "215/300")
+    eq(ns.Data.FormatSkill(150, 0), "150")
+    eq(ns.Data.FormatSkill(0, 300), "")
+    eq(ns.Data.FormatSkill(nil, nil), "")
+    local text = ns.Data.ProfessionSkillsText({
+        [185] = { name = "Cooking", skill = 225, maxSkill = 300, recipes = { [1] = 1, [2] = 1 } },
+        [164] = { name = "Blacksmithing", skill = 300, maxSkill = 300, recipes = { [3] = 1 } },
+    })
+    eq(text, "Blacksmithing 300, Cooking 225")
+end)
+
+test("Data.Members exposes maxSkill alongside skill", function()
+    local c = ctx()
+    c.own[1].professions[164].skill = 215
+    c.own[1].professions[164].maxSkill = 300
+    local crafters = ns.Data.Crafters(c)
+    local recipes = ns.Data.Index(crafters)
+    local members = ns.Data.Members(recipes, 164)
+    local billy
+    for _, m in ipairs(members) do if m.name == "Billy Joel" then billy = m end end
+    eq(billy.skill, 215)
+    eq(billy.maxSkill, 300)
+end)
+
+test("Data.GuildUsers classifies active addon users, synced, offline, and missing online members", function()
+    local c = ctx()
+    c.seen["Newbie-Mirage"] = 999 -- active addon user with 0 professions scanned
+    c.roster["Newbie"] = { online = true, class = "MAGE" }
+    c.roster["NoAddonGuy"] = { online = true, class = "ROGUE" }
+    c.roster["OfflineNoAddon"] = { online = false, class = "PRIEST", lastOnline = 7200 }
+
+    local users, summary = ns.Data.GuildUsers(c)
+    local byName = {}
+    for _, u in ipairs(users) do byName[u.name] = u end
+
+    eq(byName["Billy Joel"].status, "you")
+    eq(byName["Billy Joel"].active, true)
+    eq(byName["Dan Pal"].status, "addon")
+    eq(byName["Dan Pal"].active, true)
+    eq(byName["Newbie"].status, "addon", "seen addon user included even with 0 professions")
+    eq(byName["Newbie"].hasRecipes, false)
+    eq(byName["Fenna Frost"].status, "noaddon")
+    eq(byName["Fenna Frost"].hasAddon, true)
+    eq(byName["Kael Sun"].status, "offline")
+    eq(byName["NoAddonGuy"].status, "missing")
+    eq(byName["NoAddonGuy"].hasAddon, false)
+    eq(byName["OfflineNoAddon"], nil, "offline guildmates without Marketplace are not listed")
+
+    eq(summary.onlineAddon, 3, "Billy Joel + Dan Pal + Newbie")
+    eq(summary.syncedTotal, 6, "2 own + Dan + Newbie + Fenna + Kael")
+    eq(summary.onlineTotal, 5, "Billy + Dan + Newbie + Fenna + NoAddonGuy")
+
+    local addonOnly = ns.Data.FilterGuildUsers(users, { showMissing = false })
+    eq(#addonOnly, 6, "missing users hidden by default")
+    local onlineWithMissing = ns.Data.FilterGuildUsers(users, { onlineOnly = true, showMissing = true })
+    eq(#onlineWithMissing, 5, "all 5 online guildmates shown when showMissing + onlineOnly")
+    local searched = ns.Data.FilterGuildUsers(users, { query = "newb" })
+    eq(#searched, 1); eq(searched[1].name, "Newbie")
+
+    eq(ns.Data.GuildUserStatusText(byName["Billy Joel"]), "You")
+    eq(ns.Data.GuildUserStatusText(byName["Dan Pal"]), "Active")
+    eq(ns.Data.GuildUserStatusText(byName["Fenna Frost"]), "Synced")
+    eq(ns.Data.GuildUserStatusText(byName["NoAddonGuy"]), "No addon")
+    eq(ns.Data.GuildUserStatusText(byName["Kael Sun"]), "Seen 2d")
+
+    -- Duplicate short names (e.g. "Dan Pal" empty + "Dan Pal-Mirage" populated) deterministically prefer populated/newer.
+    c.guildData["Dan Pal-Mirage"] = { professions = { [185] = { name = "Cooking", skill = 250, recipes = { [7] = 1 } } }, updated = 500 }
+    c.guildData["Dan Pal"] = { professions = {}, updated = 100 }
+    local deduped = ns.Data.GuildUsers(c)
+    local danEntry
+    for _, u in ipairs(deduped) do if u.name == "Dan Pal" then danEntry = u end end
+    eq(danEntry.profText, "Cooking 250")
+end)
+
 print(passed .. " passed, " .. failed .. " failed")
 if failed > 0 then
     os.exit(1)

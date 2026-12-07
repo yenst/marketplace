@@ -156,7 +156,7 @@ end
 local function buildChoices(list)
     local out = {}
     for _, item in ipairs(list or {}) do
-        out[#out + 1] = { value = item.id, label = item.label }
+        out[#out + 1] = { value = item.id or item.key, label = item.label }
     end
     return out
 end
@@ -329,6 +329,9 @@ end
 function SettingsPanel.Refresh()
     for _, fn in ipairs(refreshers) do
         fn()
+    end
+    if ns.GuildPanel and ns.GuildPanel.RefreshSettings then
+        ns.GuildPanel.RefreshSettings()
     end
 end
 

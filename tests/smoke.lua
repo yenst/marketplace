@@ -645,7 +645,8 @@ win.member.scripts.OnClick(win.member)
 assert(win.memberMenu.shown and win.memberMenu.rows[1].label.text == "All members", "member menu")
 local danRow
 for _, row in ipairs(win.memberMenu.rows) do if row.shown and row.label.text:find("^Dan") then danRow = row end end
-assert(danRow and danRow.count.text == "1" and danRow.label.text:find("%(150%)"), "Dan in the menu with his level and 1 pattern here")
+assert(danRow and danRow.label.text == "Dan" and danRow.skill.text == "150/150",
+    "Dan in the menu with clean name and skill instead of recipe count: " .. tostring(danRow and danRow.label.text) .. " / " .. tostring(danRow and danRow.skill and danRow.skill.text))
 assert(danRow.class.shown and not win.memberMenu.rows[1].class.shown, "class icons in the member menu, none for All members")
 danRow.scripts.OnClick(danRow)
 assert(not win.memberMenu.shown and win.member.text.text == "Dan", "filtered to Dan")
@@ -1118,9 +1119,48 @@ do
     MarketplaceDB.settings.ahTab = false
     win:Show()
     assert(not win.ahTab.shown and win.browse.shown, "disabling ahTab hides AH tab and switches back to Professions")
+    assert(win.guildTab.shown, "Guild & Settings side tab stays visible when AH tab is hidden")
     MarketplaceDB.settings.ahTab = true
     ns.Window.Refresh()
     assert(win.ahTab.shown, "re-enabling ahTab shows AH tab again")
+
+    -- Guild & Settings tab (button under AH): shows active Marketplace users,
+    -- online/missing filters, click-to-browse crafter, and in-window settings.
+    assert(win.guildTab and win.guild, "Guild & Settings tab built under AH")
+    win.guildTab.scripts.OnClick(win.guildTab)
+    assert(win.guild.shown and not win.browse.shown and not win.ah.shown, "clicking Guild & Settings tab switches view")
+    assert(win.guild.headSummary.text:find("online running Marketplace"), "Guild header summary: " .. tostring(win.guild.headSummary.text))
+    local foundDan
+    for _, row in ipairs(win.guild.rows) do
+        if row.shown and row.name.text == "Dan" then foundDan = row end
+    end
+    assert(foundDan and foundDan.status.text:find("Active") and foundDan.profs.text:find("Cooking 150"),
+        "Dan listed as Active with Cooking 150 and no recipe count")
+    -- Hovering a roster row builds its tooltip cleanly without errors.
+    foundDan.scripts.OnEnter(foundDan)
+    foundDan.scripts.OnLeave(foundDan)
+    -- Search filter and online/missing toggles in Guild panel.
+    win.guild.search:SetText("cook")
+    win.guild.search.scripts.OnTextChanged(win.guild.search)
+    assert(win.guild.rows[1].shown, "Guild panel search matches profession name")
+    win.guild.search:SetText("")
+    win.guild.search.scripts.OnTextChanged(win.guild.search)
+    win.guild.missingToggle.scripts.OnClick(win.guild.missingToggle)
+    win.guild.onlineToggle.scripts.OnClick(win.guild.onlineToggle)
+    assert(win.guild.rows[1].shown, "filtered online roster still shows active members")
+    win.guild.onlineToggle.scripts.OnClick(win.guild.onlineToggle)
+    win.guild.missingToggle.scripts.OnClick(win.guild.missingToggle)
+    -- Actions and Refresh button inside Guild panel run cleanly.
+    win.guild.refresh.scripts.OnClick(win.guild.refresh)
+    win.guild.resetPosBtn.scripts.OnClick(win.guild.resetPosBtn)
+    win.guild.clearNamesBtn.scripts.OnClick(win.guild.clearNamesBtn)
+    -- Clicking a crafter jumps back to Professions filtered to them.
+    foundDan.scripts.OnClick(foundDan)
+    assert(win.browse.shown and not win.guild.shown and win.member.text.text == "Dan",
+        "clicking a crafter in Guild panel jumps to their recipes")
+    -- Reset member filter back to All members.
+    win.member.scripts.OnClick(win.member)
+    win.memberMenu.rows[1].scripts.OnClick(win.memberMenu.rows[1])
 
     MarketplaceDB.settings.guildTab = false
     ns.GuildTab.Update()

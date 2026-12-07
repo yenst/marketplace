@@ -524,7 +524,10 @@ local function addRecipeMembers(byKey, recipe, prof)
         local m = byKey[c.key]
         if not m then
             local p = prof ~= "all" and c.professions and c.professions[prof]
-            m = { key = c.key, name = c.name, class = c.class, state = c.state, count = 0, skill = p and p.skill }
+            m = {
+                key = c.key, name = c.name, class = c.class, state = c.state,
+                count = 0, skill = p and p.skill, maxSkill = p and p.maxSkill,
+            }
             byKey[c.key] = m
         end
         m.count = m.count + 1
@@ -532,8 +535,8 @@ local function addRecipeMembers(byKey, recipe, prof)
 end
 
 -- Members for the member filter, by name: those with any patterns in the
--- profession (or any at all). { { key, name, class, state, count, skill } }
--- (skill: their level in that profession; nil for "all")
+-- profession (or any at all). { { key, name, class, state, count, skill, maxSkill } }
+-- (skill/maxSkill: their level in that profession; nil for "all")
 function Data.Members(recipes, prof)
     local byKey = {}
     for _, r in pairs(recipes) do
@@ -800,4 +803,231 @@ function Data.RefreshText(phase, got, total)
         return string.format("Updated %d of %d; the rest will follow", got, total)
     end
     return ""
+end
+
+-- Guild addon roster -------------------------------------------------------------
+
+local GUILD_USER_ORDER = { you = 0, addon = 1, noaddon = 2, offline = 3, missing = 4 }
+
+-- "215/300" when maxSkill is known, "215" when only skill is known, else "".
+function Data.FormatSkill(skill, maxSkill)
+    if not skill or skill <= 0 then
+        return ""
+    end
+    if maxSkill and maxSkill > 0 then
+        return skill .. "/" .. maxSkill
+    end
+    return tostring(skill)
+end
+
+-- Compact profession list with skill levels (no recipe counts), highest skill first:
+-- "Blacksmithing 300, Cooking 225".
+function Data.ProfessionSkillsText(professions)
+    local items = {}
+    for _, p in pairs(professions or {}) do
+        if p.name and p.name ~= "" then
+            items[#items + 1] = { name = p.name, skill = p.skill or 0 }
+        end
+    end
+    table.sort(items, function(a, b)
+        if a.skill ~= b.skill then
+            return a.skill > b.skill
+        end
+        return a.name < b.name
+    end)
+    local parts = {}
+    for _, p in ipairs(items) do
+        parts[#parts + 1] = p.skill > 0 and (p.name .. " " .. p.skill) or p.name
+    end
+    return table.concat(parts, ", ")
+end
+
+local function hasAnyRecipes(professions)
+    for _, p in pairs(professions or {}) do
+        if next(p.recipes or {}) then
+            return true
+        end
+    end
+    return false
+end
+
+local function indexSeenByShort(seen)
+    local out = {}
+    for sender, ts in pairs(seen or {}) do
+        local short = Data.ShortName(sender)
+        if not out[short] or (ts or 0) > out[short] then
+            out[short] = ts
+        end
+    end
+    return out
+end
+
+local function isBetterGuildEntry(candidate, current)
+    if not current then
+        return true
+    end
+    local candHas = next(candidate.professions or {}) ~= nil
+    local curHas = next(current.professions or {}) ~= nil
+    if candHas ~= curHas then
+        return candHas
+    end
+    return (candidate.updated or 0) > (current.updated or 0)
+end
+
+local function indexGuildByShort(guildData)
+    local out = {}
+    for sender, entry in pairs(guildData or {}) do
+        local short = Data.ShortName(sender)
+        if isBetterGuildEntry(entry, out[short]) then
+            out[short] = entry
+        end
+    end
+    return out
+end
+
+local function guildUserSort(a, b)
+    local oa, ob = GUILD_USER_ORDER[a.status] or 9, GUILD_USER_ORDER[b.status] or 9
+    if oa ~= ob then
+        return oa < ob
+    end
+    return a.name < b.name
+end
+
+local function addOwnGuildUsers(list, taken, partial, own, roster)
+    for _, c in ipairs(own or {}) do
+        local short = Data.ShortName(c.name)
+        local key = c.key or (taken[short] and (short .. "#" .. (#list + 1)) or short)
+        if c.partial then
+            partial[short] = partial[short] or {}
+            partial[short][#partial[short] + 1] = c.class or true
+        end
+        local r = roster[short]
+        local status = ownState(c, r)
+        list[#list + 1] = {
+            key = key, name = short, class = c.class, mine = true,
+            status = status, hasAddon = true, active = status == "you",
+            online = status == "you" or status == "noaddon",
+            lastOnline = r and r.lastOnline,
+            professions = c.professions or {},
+            profText = Data.ProfessionSkillsText(c.professions),
+            hasRecipes = hasAnyRecipes(c.professions),
+        }
+        taken[short] = true
+    end
+end
+
+local function addSyncedGuildUsers(list, taken, skipPartial, guildByShort, seenByShort, roster, trustRoster)
+    local shorts = {}
+    for short in pairs(seenByShort) do shorts[short] = true end
+    for short in pairs(guildByShort) do shorts[short] = true end
+    for short in pairs(shorts) do
+        local seenAt = seenByShort[short]
+        local entry = guildByShort[short]
+        local r = roster[short]
+        local left = trustRoster and not r and not seenAt
+        local hasData = entry and next(entry.professions or {}) ~= nil
+        if not taken[short] and not skipPartial[short] and not left and (seenAt or hasData) then
+            local status = guildCrafterState(short, r, seenByShort)
+            local profs = entry and entry.professions or {}
+            list[#list + 1] = {
+                key = short, name = short, class = r and r.class,
+                status = status, hasAddon = true, active = status == "addon",
+                online = online(status),
+                lastOnline = r and r.lastOnline,
+                updated = entry and entry.updated or seenAt,
+                professions = profs,
+                profText = Data.ProfessionSkillsText(profs),
+                hasRecipes = hasAnyRecipes(profs),
+            }
+            taken[short] = true
+        end
+    end
+end
+
+local function addMissingOnlineUsers(list, taken, roster)
+    for short, r in pairs(roster) do
+        if r.online and not taken[short] then
+            list[#list + 1] = {
+                key = short, name = short, class = r.class,
+                status = "missing", hasAddon = false, active = false, online = true,
+                professions = {}, profText = "", hasRecipes = false,
+            }
+            taken[short] = true
+        end
+    end
+end
+
+-- Guild members and their Marketplace status for the Guild & Settings panel.
+-- Includes everyone seen running Marketplace this session (even with 0
+-- professions scanned), previously synced guildmates, and currently online
+-- guildmates without Marketplace (status = "missing").
+--   ctx = { own, guildData, roster, seen, trustRoster }
+-- Returns (list, summary) where:
+--   list = { { key, name, class, status, hasAddon, active, online, mine,
+--              lastOnline, updated, professions, profText, hasRecipes } }
+--   summary = { onlineAddon, onlineTotal, syncedTotal, rosterTotal }
+function Data.GuildUsers(ctx)
+    local roster = ctx.roster or {}
+    local seenByShort = indexSeenByShort(ctx.seen)
+    local guildByShort = indexGuildByShort(ctx.guildData)
+    local list, taken, partial = {}, {}, {}
+
+    addOwnGuildUsers(list, taken, partial, ctx.own, roster)
+    local skipPartial = buildPartialSkips(partial, ctx.guildData, roster, taken)
+    addSyncedGuildUsers(list, taken, skipPartial, guildByShort, seenByShort, roster, ctx.trustRoster)
+    addMissingOnlineUsers(list, taken, roster)
+    table.sort(list, guildUserSort)
+
+    local onlineAddon, onlineTotal, syncedTotal, rosterTotal = 0, 0, 0, 0
+    for _, u in ipairs(list) do
+        if u.active then onlineAddon = onlineAddon + 1 end
+        if u.online then onlineTotal = onlineTotal + 1 end
+        if u.hasAddon then syncedTotal = syncedTotal + 1 end
+    end
+    for _ in pairs(roster) do
+        rosterTotal = rosterTotal + 1
+    end
+    return list, {
+        onlineAddon = onlineAddon,
+        onlineTotal = onlineTotal,
+        syncedTotal = syncedTotal,
+        rosterTotal = rosterTotal,
+    }
+end
+
+-- Filters a Data.GuildUsers list by query, onlineOnly, and showMissing.
+function Data.FilterGuildUsers(list, filter)
+    local query = filter and (filter.query or ""):lower() or ""
+    local onlineOnly = filter and filter.onlineOnly == true
+    local showMissing = filter and filter.showMissing == true
+    local out = {}
+    for _, u in ipairs(list or {}) do
+        local keepAddon = showMissing or u.hasAddon
+        local keepOnline = (not onlineOnly) or u.online
+        local keepQuery = query == ""
+            or u.name:lower():find(query, 1, true)
+            or u.profText:lower():find(query, 1, true)
+        if keepAddon and keepOnline and keepQuery then
+            out[#out + 1] = u
+        end
+    end
+    return out
+end
+
+-- Right-hand status label for a Data.GuildUsers entry.
+function Data.GuildUserStatusText(user, now)
+    if user.status == "you" then
+        return "You"
+    elseif user.status == "addon" then
+        return "Active"
+    elseif user.status == "noaddon" then
+        return "Synced"
+    elseif user.status == "missing" then
+        return "No addon"
+    end
+    local ago = user.lastOnline
+    if not ago and user.updated and now then
+        ago = math.max(0, now - user.updated)
+    end
+    return ago and ("Seen " .. Data.Ago(ago)) or "Offline"
 end

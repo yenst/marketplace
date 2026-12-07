@@ -22,6 +22,7 @@ AuctionSync.lua
 Theme.lua
 Widgets.lua
 AuctionTab.lua
+GuildPanel.lua
 Window.lua
 GuildTab.lua
 Tooltip.lua

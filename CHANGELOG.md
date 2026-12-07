@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.19
+
+- Added an in-window **Guild & Settings** tab (beaver icon under the Auction House tab on the right edge of the window):
+  - **Guild Addon Roster:** shows who in the guild is running Marketplace right now (including active members with no professions scanned yet), previously synced guildmates, and optionally online guildmates without the addon, with search, `Online only`, and `Show missing` filters and click-to-browse crafter filtering.
+  - **In-window Settings:** clean EllesmereUI-styled controls for all General, Auction House sync, default sort, and quick action settings, kept in sync with Blizzard's Options → AddOns → Marketplace panel.
+- Member filter dropdown: removed recipe counts and replaced them with right-aligned profession skill levels (`skill/maxSkill`) alongside clean member names.
+- Fixed the Default Recipe Sort dropdown in Blizzard's Settings panel (`Data.SORTS` key lookup).
+
 ## 0.1.18
 
 - Fixed Auctionator `attempt to compare string with number` error in `Database/Mixin.lua` (`GetPriceHistory`) when selecting items on the Selling tab:

@@ -217,14 +217,16 @@ local function gather()
         end
     end
     local roster, size = readRoster()
-    local crafters = Data.Crafters({
+    local guildCtx = {
+        guild = guild,
         own = own,
         guildData = guild and ns.db.guilds[guild] or {},
         roster = roster,
         seen = ns.Sync.seen,
         trustRoster = ns.Sync.Members() ~= nil,
-    })
-    model.crafters, model.rosterSize = crafters, size
+    }
+    local crafters = Data.Crafters(guildCtx)
+    model.guildCtx, model.crafters, model.rosterSize = guildCtx, crafters, size
     local names = {}
     for _, p in ipairs(gameProfessions()) do
         names[p.id] = p.name
@@ -399,6 +401,9 @@ local function hideMenus()
     if ns.AuctionTab then
         ns.AuctionTab.HideMenus()
     end
+    if ns.GuildPanel then
+        ns.GuildPanel.HideMenus()
+    end
 end
 
 -- Sets (or with nil clears) the member filter.
@@ -454,9 +459,9 @@ local function buildMemberMenu()
         row.class:SetPoint("LEFT", 16, 0)
         row.label = W.Text(row, 12)
         row.label:SetPoint("LEFT", 36, 0)
-        row.label:SetPoint("RIGHT", -40, 0)
-        row.count = W.Text(row, 11, Theme.muted, "RIGHT")
-        row.count:SetPoint("RIGHT", -6, 0)
+        row.label:SetPoint("RIGHT", -56, 0)
+        row.skill = W.Text(row, 11, Theme.muted, "RIGHT")
+        row.skill:SetPoint("RIGHT", -6, 0)
         row:SetScript("OnEnter", function(self) self.hover:Show() end)
         row:SetScript("OnLeave", function(self) self.hover:Hide() end)
         row:SetScript("OnClick", function(self) setMember(self.key or nil) end)
@@ -998,6 +1003,22 @@ local function selectRecipeFromAH(recipeID)
     Window.Refresh()
 end
 
+local function selectMemberFromGuild(memberKey)
+    state.view = "professions"
+    state.prof = "all"
+    state.query = ""
+    state.member = memberKey
+    state.onlineOnly = false
+    state.selected = nil
+    state.offset = 0
+    state.crafterOffset = 0
+    if frame and frame.search then
+        frame.search:SetText("")
+    end
+    hideMenus()
+    Window.Refresh()
+end
+
 local function buildTabs()
     frame.tabs = {}
     for i = 1, MAX_TABS do
@@ -1014,6 +1035,13 @@ local function buildTabs()
         return "Auction House", "Browse scanned auction prices and refresh from your guild."
     end, function()
         state.view = "ah"
+        hideMenus()
+        Window.Refresh()
+    end)
+    frame.guildTab = W.IconButton(frame, TAB_SIZE, ns.ICON, "G", function()
+        return "Guild & Settings", "See who in your guild runs Marketplace and configure addon settings."
+    end, function()
+        state.view = "guild"
         hideMenus()
         Window.Refresh()
     end)
@@ -1046,6 +1074,10 @@ local function build()
         onSelectRecipe = selectRecipeFromAH,
         onModifiedItemClick = modifiedItemClick,
     })
+    frame.guild = ns.GuildPanel.Build(frame, {
+        onSelectMember = selectMemberFromGuild,
+        onSyncUpdate = Window.DrawSync,
+    })
     buildTabs()
     frame:SetScript("OnShow", function()
         ns.Sync.RequestRoster()
@@ -1076,15 +1108,24 @@ local function drawTabs()
             tab:SetSelected(state.view == "professions" and state.prof == e.prof)
         end
     end
+    local utilY = -40 - shown * (TAB_SIZE + 4) - 16
     if frame.ahTab then
         local showAH = not (ns.db and ns.db.settings and ns.db.settings.ahTab == false)
         if not showAH and state.view == "ah" then
             state.view = "professions"
         end
         frame.ahTab:SetShown(showAH)
-        frame.ahTab:ClearAllPoints()
-        frame.ahTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 2, -40 - shown * (TAB_SIZE + 4) - 16)
-        frame.ahTab:SetSelected(state.view == "ah")
+        if showAH then
+            frame.ahTab:ClearAllPoints()
+            frame.ahTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 2, utilY)
+            frame.ahTab:SetSelected(state.view == "ah")
+            utilY = utilY - (TAB_SIZE + 4)
+        end
+    end
+    if frame.guildTab then
+        frame.guildTab:ClearAllPoints()
+        frame.guildTab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 2, utilY)
+        frame.guildTab:SetSelected(state.view == "guild")
     end
 end
 
@@ -1466,12 +1507,12 @@ function Window.DrawMemberMenu()
         row:SetShown(e ~= nil)
         if e then
             row.key = e.key or false -- false: "All members"
-            row.label:SetText(e.name .. (e.skill and e.skill > 0 and (Theme.Hex(Theme.muted) .. " (" .. e.skill .. ")|r") or ""))
+            row.label:SetText(e.name)
             local selected = e.key == state.member
             row.label:SetTextColor(unpack(e.key and classColor(e.class) or Theme.text))
             setClassIcon(row.class, e.key and e.class)
             row.label:SetAlpha((selected or not state.member and not e.key) and 1 or 0.85)
-            row.count:SetText(e.count and tostring(e.count) or "")
+            row.skill:SetText(Data.FormatSkill(e.skill, e.maxSkill))
             row.dot:SetShown(e.state ~= nil and Data.IsOnline(e.state))
         end
     end
@@ -1539,6 +1580,9 @@ function Window.DrawSync()
     local cooldown = ns.Sync.RefreshCooldown()
     frame.syncText:SetText(Data.RefreshText(phase, got, total))
     frame.refresh:SetDisabled(model.rosterSize == 0 or phase == "checking" or phase == "updating" or cooldown > 0)
+    if ns.GuildPanel then
+        ns.GuildPanel.DrawSync()
+    end
 end
 ns.Sync.OnRefresh = Window.DrawSync
 
@@ -1562,12 +1606,20 @@ function Window.Refresh()
     gather()
     drawTabs()
     local isAH = state.view == "ah"
-    frame.browse:SetShown(not isAH)
+    local isGuild = state.view == "guild"
+    frame.browse:SetShown(not isAH and not isGuild)
     if frame.ah then
         frame.ah:SetShown(isAH)
     end
+    if frame.guild then
+        frame.guild:SetShown(isGuild)
+    end
     if isAH then
         ns.AuctionTab.Refresh()
+        return
+    end
+    if isGuild then
+        ns.GuildPanel.Refresh(model.guildCtx)
         return
     end
     state.favorites = ns.db.favorites
@@ -1618,13 +1670,16 @@ function Window.ItemDataArrived(itemID, success)
         ns.AuctionTab.OnItemLoaded(itemID, success)
         return
     end
+    if state.view == "guild" then
+        return
+    end
     if redrawQueued then
         return
     end
     redrawQueued = true
     C_Timer.After(0.3, function()
         redrawQueued = false
-        if not frame or not frame:IsShown() or state.view == "ah" then
+        if not frame or not frame:IsShown() or state.view ~= "professions" then
             return
         end
         if (state.query or "") ~= "" or hasUnresolvedItems() then
