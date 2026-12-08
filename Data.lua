@@ -842,6 +842,49 @@ function Data.ProfessionSkillsText(professions)
     return table.concat(parts, ", ")
 end
 
+-- Secondary professions, in the order of their Guild roster columns.
+local SECONDARY_PROFESSIONS = { 185, 129, 356 } -- Cooking, First Aid, Fishing
+local PRIMARY_SLOTS = 2
+
+local function professionSlot(id, p)
+    return p and { id = id, name = p.name, skill = p.skill or 0 } or false
+end
+
+local function primaryProfessionSlots(professions)
+    local isSecondary, primaries = {}, {}
+    for _, id in ipairs(SECONDARY_PROFESSIONS) do
+        isSecondary[id] = true
+    end
+    for id, p in pairs(professions) do
+        if not isSecondary[id] then
+            primaries[#primaries + 1] = professionSlot(id, p)
+        end
+    end
+    table.sort(primaries, function(a, b)
+        if a.skill ~= b.skill then
+            return a.skill > b.skill
+        end
+        return a.id < b.id
+    end)
+    return primaries
+end
+
+-- A member's professions in fixed Guild roster columns: the two highest
+-- primary professions, then one column per secondary profession.
+-- Returns { slot, ... } where slot = { id, name, skill }, or false when empty.
+function Data.ProfessionSlots(professions)
+    professions = professions or {}
+    local primaries = primaryProfessionSlots(professions)
+    local slots = {}
+    for i = 1, PRIMARY_SLOTS do
+        slots[i] = primaries[i] or false
+    end
+    for _, id in ipairs(SECONDARY_PROFESSIONS) do
+        slots[#slots + 1] = professionSlot(id, professions[id])
+    end
+    return slots
+end
+
 local function hasAnyRecipes(professions)
     for _, p in pairs(professions or {}) do
         if next(p.recipes or {}) then
@@ -910,6 +953,7 @@ local function addOwnGuildUsers(list, taken, partial, own, roster)
             lastOnline = r and r.lastOnline,
             professions = c.professions or {},
             profText = Data.ProfessionSkillsText(c.professions),
+            profSlots = Data.ProfessionSlots(c.professions),
             hasRecipes = hasAnyRecipes(c.professions),
         }
         taken[short] = true
@@ -937,6 +981,7 @@ local function addSyncedGuildUsers(list, taken, skipPartial, guildByShort, seenB
                 updated = entry and entry.updated or seenAt,
                 professions = profs,
                 profText = Data.ProfessionSkillsText(profs),
+                profSlots = Data.ProfessionSlots(profs),
                 hasRecipes = hasAnyRecipes(profs),
             }
             taken[short] = true
@@ -986,7 +1031,7 @@ local function addMissingUsers(list, taken, skipPartial, roster)
                 status = isOnline and "missing" or "missing_offline",
                 hasAddon = false, active = false, online = isOnline,
                 lastOnline = r.lastOnline,
-                professions = {}, profText = "", hasRecipes = false,
+                professions = {}, profText = "", profSlots = Data.ProfessionSlots(), hasRecipes = false,
             }
             taken[short] = true
         end
@@ -1001,7 +1046,8 @@ end
 --   ctx = { own, guildData, roster, seen, trustRoster }
 -- Returns (list, summary) where:
 --   list = { { key, name, class, status, hasAddon, active, online, mine,
---              lastOnline, updated, professions, profText, hasRecipes } }
+--              lastOnline, updated, professions, profText, profSlots,
+--              hasRecipes } }   (profSlots as returned by Data.ProfessionSlots)
 --   summary = { onlineAddon, onlineTotal, syncedTotal, rosterTotal }
 function Data.GuildUsers(ctx)
     local roster = ctx.roster or {}
@@ -1049,22 +1095,4 @@ function Data.FilterGuildUsers(list, filter)
         end
     end
     return out
-end
-
--- Right-hand status label for a Data.GuildUsers entry.
-function Data.GuildUserStatusText(user, now)
-    if user.status == "you" then
-        return "You"
-    elseif user.status == "addon" then
-        return "Active"
-    elseif user.status == "noaddon" then
-        return "Synced"
-    elseif user.status == "missing" or user.status == "missing_offline" then
-        return "No addon"
-    end
-    local ago = user.lastOnline
-    if not ago and user.updated and now then
-        ago = math.max(0, now - user.updated)
-    end
-    return ago and ("Seen " .. Data.Ago(ago)) or "Offline"
 end

@@ -1331,13 +1331,6 @@ test("Data.GuildUsers classifies active addon users, synced, offline, and missin
     local searched = ns.Data.FilterGuildUsers(users, { query = "newb" })
     eq(#searched, 1); eq(searched[1].name, "Newbie")
 
-    eq(ns.Data.GuildUserStatusText(byName["Billy Joel"]), "You")
-    eq(ns.Data.GuildUserStatusText(byName["Dan Pal"]), "Active")
-    eq(ns.Data.GuildUserStatusText(byName["Fenna Frost"]), "Synced")
-    eq(ns.Data.GuildUserStatusText(byName["NoAddonGuy"]), "No addon")
-    eq(ns.Data.GuildUserStatusText(byName["OfflineNoAddon"]), "No addon")
-    eq(ns.Data.GuildUserStatusText(byName["Kael Sun"]), "Seen 2d")
-
     -- Duplicate short names (e.g. "Dan Pal" empty + "Dan Pal-Mirage" populated) deterministically prefer populated/newer.
     c.guildData["Dan Pal-Mirage"] = { professions = { [185] = { name = "Cooking", skill = 250, recipes = { [7] = 1 } } }, updated = 500 }
     c.guildData["Dan Pal"] = { professions = {}, updated = 100 }
@@ -1345,6 +1338,27 @@ test("Data.GuildUsers classifies active addon users, synced, offline, and missin
     local danEntry
     for _, u in ipairs(deduped) do if u.name == "Dan Pal" then danEntry = u end end
     eq(danEntry.profText, "Cooking 250")
+    eq(danEntry.profSlots[3].skill, 250, "roster entries carry their profession columns")
+end)
+
+test("Data.ProfessionSlots puts the two highest primaries first, then fixed secondary columns", function()
+    local slots = ns.Data.ProfessionSlots({
+        [129] = { name = "First Aid", skill = 300 },
+        [197] = { name = "Tailoring", skill = 255 },
+        [164] = { name = "Blacksmithing", skill = 300 },
+        [186] = { name = "Mining", skill = 40 },
+        [356] = { name = "Fishing" },
+    })
+    eq(#slots, 5)
+    eq(slots[1].id, 164); eq(slots[1].skill, 300)
+    eq(slots[2].id, 197); eq(slots[2].skill, 255)
+    eq(slots[3], false, "no Cooking")
+    eq(slots[4].id, 129)
+    eq(slots[5].id, 356); eq(slots[5].skill, 0)
+
+    local empty = ns.Data.ProfessionSlots()
+    eq(#empty, 5)
+    for _, slot in ipairs(empty) do eq(slot, false) end
 end)
 
 test("Data.GuildUsers suppresses Forever First Last duplicate for partial own character", function()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.21
+
+- Cleaner, info-first **Guild & Settings** roster:
+  - Professions now show as icon + skill columns: the two highest primary professions, then fixed Cooking, First Aid, and Fishing columns that line up down the list.
+  - One status dot per member (green while Marketplace is active) replaces the class icon, status column, and repeated online indicators; names are class-coloured while online and members without the addon are dimmed.
+  - Hovering a member shows their sync status, last online, when their recipes were synced, and every profession with skill and max skill.
+  - Replaced the large header with a single line (guild name plus online/synced counts), removed the column header strips, added row dividers, and fit 22 members per page instead of 20.
+
 ## 0.1.20
 
 - WoW Forever `"First Last"` name handling & Guild roster polish:

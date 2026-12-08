@@ -138,10 +138,7 @@ local function recipeLink(id)
     return string.format("|cffffd000|Henchant:%d|h[%s]|h|r", id, label)
 end
 
-local function professionTexture(id)
-    local T = C_TradeSkillUI
-    return T and T.GetTradeSkillTexture and T.GetTradeSkillTexture(id)
-end
+local professionTexture = W.ProfessionTexture
 
 -- The classic crafting professions, named the way the client names them.
 -- (GetAllProfessionTradeSkillLines on Forever returns several skill lines per

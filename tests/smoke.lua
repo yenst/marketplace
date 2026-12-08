@@ -1129,13 +1129,16 @@ do
     assert(win.guildTab and win.guild, "Guild & Settings tab built under AH")
     win.guildTab.scripts.OnClick(win.guildTab)
     assert(win.guild.shown and not win.browse.shown and not win.ah.shown, "clicking Guild & Settings tab switches view")
-    assert(win.guild.headSummary.text:find("online running Marketplace"), "Guild header summary: " .. tostring(win.guild.headSummary.text))
+    assert(win.guild.headSummary.text:find("online with Marketplace"), "Guild header summary: " .. tostring(win.guild.headSummary.text))
+    assert(win.guild.headTitle.text ~= "" and win.guild.footer.text:find("^%d+ members?$"),
+        "Guild header names the guild and footer only counts members: " .. tostring(win.guild.footer.text))
     local foundDan
     for _, row in ipairs(win.guild.rows) do
         if row.shown and row.name.text == "Dan" then foundDan = row end
     end
-    assert(foundDan and foundDan.status.text:find("Active") and foundDan.profs.text:find("Cooking 150"),
-        "Dan listed as Active with Cooking 150 and no recipe count")
+    local cooking = foundDan and foundDan.slots[3]
+    assert(cooking and cooking.icon.shown and cooking.skill.text == "150" and not foundDan.slots[1].icon.shown,
+        "Dan listed with a Cooking 150 icon column and empty primary columns")
     -- Hovering a roster row builds its tooltip cleanly without errors.
     foundDan.scripts.OnEnter(foundDan)
     foundDan.scripts.OnLeave(foundDan)

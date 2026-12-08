@@ -10,16 +10,26 @@ ns.GuildPanel = GuildPanel
 
 local PAD = 14
 local HEADER_TOP = -40
-local CONTROLS_TOP = -102
-local LIST_TOP = -132
+local CONTROLS_TOP = -68
+local LIST_TOP = -98
 local BOTTOM_PAD = 36
 local ROSTER_WIDTH = 456
 local COLUMN_GAP = 12
 local SETTINGS_LEFT = PAD + ROSTER_WIDTH + COLUMN_GAP
 local SETTINGS_INNER_PAD = 12
-local LIST_HEADER_HEIGHT = 20
+local LIST_INSET = 3
 local ROW_HEIGHT = 24
-local ROWS = 20
+local ROWS = 22
+local DOT_SIZE = 6
+local NAME_LEFT = 20
+local NAME_WIDTH = 160
+local PROFS_LEFT = NAME_LEFT + NAME_WIDTH + 8
+local PROF_SLOT_WIDTH = 46
+local PROF_ICON_SIZE = 14
+local PRIMARY_SLOTS = 2
+local SECONDARY_GAP = 12
+local UNKNOWN_PROF_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+local NO_ADDON_ALPHA = 0.6
 local SEARCH_WIDTH = 208
 local ONLINE_WIDTH = 98
 local MISSING_WIDTH = 114
@@ -30,8 +40,17 @@ local ACTION_WIDTH = 116
 local ACTION_GAP = 8
 local MENU_ROW_HEIGHT = 20
 local MENU_WIDTH = 156
-local NAME_ALPHA = { missing = 0.75, missing_offline = 0.55 }
-local STATUS_ALPHA = { missing = 0.65, missing_offline = 0.45 }
+local NO_GUILD_TITLE = "Not in a guild"
+-- Tooltip explanation of each Data.GuildUsers status; the row itself only
+-- shows a dot (green while Marketplace is active).
+local STATUS_DETAIL = {
+    you = "Your character",
+    addon = "Online with Marketplace",
+    noaddon = "Online, Marketplace not heard this session",
+    offline = "Offline, synced earlier",
+    missing = "Online, no Marketplace",
+    missing_offline = "Offline, no Marketplace",
+}
 
 local root, callbacks
 local state = { query = "", onlineOnly = false, showMissing = false, offset = 0 }
@@ -52,17 +71,6 @@ local function hoverTexture(parent)
     tex:SetColorTexture(1, 1, 1, 0.05)
     tex:Hide()
     return tex
-end
-
-local function setClassIcon(tex, class)
-    local coords = class and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[class]
-    if coords then
-        tex:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
-        tex:SetTexCoord(unpack(coords))
-        tex:Show()
-    else
-        tex:Hide()
-    end
 end
 
 local function classColor(class)
@@ -106,21 +114,11 @@ Theme.OnChange(paintSectionHeaders)
 -- Header & footer -----------------------------------------------------------
 
 local function buildHeader()
-    local tile = W.IconTile(root, 44)
-    tile:SetPoint("TOPLEFT", PAD, HEADER_TOP)
-    tile.icon:SetTexture(ns.ICON)
-
     root.headTitle = W.Text(root, 15)
-    root.headTitle:SetPoint("TOPLEFT", tile, "TOPRIGHT", 10, -4)
-    root.headTitle:SetText("Guild & Settings")
+    root.headTitle:SetPoint("TOPLEFT", PAD, HEADER_TOP)
 
     root.headSummary = W.Text(root, 11, Theme.muted)
-    root.headSummary:SetPoint("TOPLEFT", root.headTitle, "BOTTOMLEFT", 0, -4)
-    root.headSummary:SetPoint("RIGHT", -PAD, 0)
-
-    local line = W.Line(root)
-    line:SetPoint("TOPLEFT", PAD, -92)
-    line:SetPoint("TOPRIGHT", -PAD, -92)
+    root.headSummary:SetPoint("BOTTOMLEFT", root.headTitle, "BOTTOMRIGHT", 10, 1)
 end
 
 local function buildFooter()
@@ -178,23 +176,25 @@ local function buildRosterFilters()
     end)
 end
 
-local function buildPanelStrip(panel, title)
-    local header = CreateFrame("Frame", nil, panel)
-    header:SetPoint("TOPLEFT", 1, -1)
-    header:SetPoint("TOPRIGHT", -1, -1)
-    header:SetHeight(LIST_HEADER_HEIGHT)
-    local bg = header:CreateTexture(nil, "BACKGROUND")
-    bg:SetAllPoints()
-    bg:SetColorTexture(1, 1, 1, 0.03)
-    local line = W.Line(header)
-    line:SetPoint("BOTTOMLEFT")
-    line:SetPoint("BOTTOMRIGHT")
-    if title then
-        local lbl = W.Text(header, 11, Theme.muted)
-        lbl:SetPoint("LEFT", 10, 0)
-        lbl:SetText(title)
+local function statusDetail(u)
+    local detail = STATUS_DETAIL[u.status]
+    if not u.online and u.lastOnline then
+        return detail .. ", last online " .. Data.Ago(u.lastOnline) .. " ago"
     end
-    return header
+    return detail
+end
+
+local function addProfessionLines(tip, professions)
+    local profs = {}
+    for _, p in pairs(professions) do
+        if p.name and p.name ~= "" then
+            profs[#profs + 1] = p
+        end
+    end
+    table.sort(profs, function(a, b) return (a.skill or 0) > (b.skill or 0) end)
+    for _, p in ipairs(profs) do
+        tip:AddDoubleLine(p.name, Data.FormatSkill(p.skill, p.maxSkill), 0.9, 0.9, 0.9, 0.7, 0.7, 0.7)
+    end
 end
 
 local function showMemberTooltip(row)
@@ -203,65 +203,61 @@ local function showMemberTooltip(row)
         return
     end
     GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
-    local c = classColor(u.class)
-    GameTooltip:AddLine(u.name, c[1], c[2], c[3])
-    if u.status == "you" then
-        GameTooltip:AddLine("Your character · Marketplace active", Theme.online[1], Theme.online[2], Theme.online[3])
-    elseif u.status == "addon" then
-        GameTooltip:AddLine("Online with Marketplace active", Theme.online[1], Theme.online[2], Theme.online[3])
-    elseif u.status == "noaddon" then
-        GameTooltip:AddLine("Online · synced earlier (addon not heard this session)", 0.8, 0.8, 0.8, true)
-    elseif u.status == "missing" then
-        GameTooltip:AddLine("Online · Marketplace not detected", 0.65, 0.65, 0.65)
-    elseif u.status == "missing_offline" then
-        local seen = u.lastOnline and (" · last online " .. Data.Ago(u.lastOnline) .. " ago") or ""
-        GameTooltip:AddLine("Offline · Marketplace not detected" .. seen, 0.55, 0.55, 0.55)
-    else
-        GameTooltip:AddLine("Offline · synced with Marketplace", 0.65, 0.65, 0.65)
+    local name = classColor(u.class)
+    local status = u.active and Theme.online or Theme.muted
+    GameTooltip:AddLine(u.name, name[1], name[2], name[3])
+    GameTooltip:AddLine(statusDetail(u), status[1], status[2], status[3], true)
+    if u.updated then
+        local age = Data.Ago(math.max(0, ns.Now() - u.updated))
+        GameTooltip:AddLine("Recipes synced " .. age .. " ago", Theme.muted[1], Theme.muted[2], Theme.muted[3])
     end
-    local profs = {}
-    for _, p in pairs(u.professions or {}) do
-        if p.name and p.name ~= "" then
-            profs[#profs + 1] = p
-        end
-    end
-    table.sort(profs, function(a, b) return (a.skill or 0) > (b.skill or 0) end)
-    for _, p in ipairs(profs) do
-        local sk = Data.FormatSkill(p.skill, p.maxSkill)
-        GameTooltip:AddDoubleLine(p.name, sk, 0.9, 0.9, 0.9, 0.7, 0.7, 0.7)
-    end
+    addProfessionLines(GameTooltip, u.professions)
     if u.hasRecipes then
         GameTooltip:AddLine("Click to browse their recipes", Theme.accent[1], Theme.accent[2], Theme.accent[3])
     end
     GameTooltip:Show()
 end
 
+-- One "[icon] skill" column of a roster row; the secondary professions sit
+-- slightly apart from the two primary ones.
+local function buildProfSlot(row, index)
+    local left = PROFS_LEFT + (index - 1) * PROF_SLOT_WIDTH
+    if index > PRIMARY_SLOTS then
+        left = left + SECONDARY_GAP
+    end
+    local slot = {}
+    slot.icon = row:CreateTexture(nil, "ARTWORK")
+    slot.icon:SetSize(PROF_ICON_SIZE, PROF_ICON_SIZE)
+    slot.icon:SetPoint("LEFT", left, 0)
+    slot.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    slot.skill = W.Text(row, 11, Theme.muted)
+    slot.skill:SetPoint("LEFT", slot.icon, "RIGHT", 4, 0)
+    return slot
+end
+
 local function buildRosterRow(list, index)
     local row = CreateFrame("Button", nil, list)
     row:SetHeight(ROW_HEIGHT)
-    row:SetPoint("TOPLEFT", 3, -LIST_HEADER_HEIGHT - 3 - (index - 1) * ROW_HEIGHT)
-    row:SetPoint("TOPRIGHT", -12, -LIST_HEADER_HEIGHT - 3 - (index - 1) * ROW_HEIGHT)
+    local top = -LIST_INSET - (index - 1) * ROW_HEIGHT
+    row:SetPoint("TOPLEFT", LIST_INSET, top)
+    row:SetPoint("TOPRIGHT", -12, top)
     row.hover = hoverTexture(row)
+    local divider = W.Line(row)
+    divider:SetPoint("BOTTOMLEFT")
+    divider:SetPoint("BOTTOMRIGHT")
 
     row.dot = row:CreateTexture(nil, "ARTWORK")
-    row.dot:SetSize(6, 6)
+    row.dot:SetSize(DOT_SIZE, DOT_SIZE)
     row.dot:SetPoint("LEFT", 6, 0)
 
-    row.class = row:CreateTexture(nil, "ARTWORK")
-    row.class:SetSize(15, 15)
-    row.class:SetPoint("LEFT", 16, 0)
-
     row.name = W.Text(row, 12)
-    row.name:SetPoint("LEFT", 36, 0)
-    row.name:SetWidth(156)
+    row.name:SetPoint("LEFT", NAME_LEFT, 0)
+    row.name:SetWidth(NAME_WIDTH)
 
-    row.status = W.Text(row, 11, Theme.muted, "RIGHT")
-    row.status:SetWidth(76)
-    row.status:SetPoint("RIGHT", -6, 0)
-
-    row.profs = W.Text(row, 11, Theme.muted)
-    row.profs:SetPoint("LEFT", 196, 0)
-    row.profs:SetPoint("RIGHT", row.status, "LEFT", -8, 0)
+    row.slots = {}
+    for i = 1, #Data.ProfessionSlots() do
+        row.slots[i] = buildProfSlot(row, i)
+    end
 
     row:SetScript("OnEnter", function(self)
         self.hover:Show()
@@ -292,17 +288,6 @@ local function buildRosterList()
         GuildPanel.DrawRoster()
     end)
 
-    local header = buildPanelStrip(list)
-    local hMember = W.Text(header, 11, Theme.muted)
-    hMember:SetPoint("LEFT", 38, 0)
-    hMember:SetText("Member")
-    local hProf = W.Text(header, 11, Theme.muted)
-    hProf:SetPoint("LEFT", 198, 0)
-    hProf:SetText("Professions")
-    local hStatus = W.Text(header, 11, Theme.muted, "RIGHT")
-    hStatus:SetPoint("RIGHT", -18, 0)
-    hStatus:SetText("Status")
-
     root.rows = {}
     for i = 1, ROWS do
         root.rows[i] = buildRosterRow(list, i)
@@ -312,8 +297,8 @@ local function buildRosterList()
         state.offset = offset
         GuildPanel.DrawRoster()
     end)
-    root.scroll:SetPoint("TOPRIGHT", -3, -LIST_HEADER_HEIGHT - 3)
-    root.scroll:SetPoint("BOTTOMRIGHT", -3, 4)
+    root.scroll:SetPoint("TOPRIGHT", -LIST_INSET, -LIST_INSET)
+    root.scroll:SetPoint("BOTTOMRIGHT", -LIST_INSET, LIST_INSET)
 
     root.empty = W.Text(list, 12, Theme.muted, "CENTER")
     root.empty:SetPoint("LEFT", 24, 0)
@@ -325,7 +310,8 @@ end
 -- Right column: Settings ----------------------------------------------------
 
 local function addSection(panel, title, y)
-    if y < -LIST_HEADER_HEIGHT - 16 then
+    local followsSection = #sectionHeaders > 0
+    if followsSection then
         local rule = W.Line(panel)
         rule:SetPoint("TOPLEFT", SETTINGS_INNER_PAD, y)
         rule:SetPoint("TOPRIGHT", -SETTINGS_INNER_PAD, y)
@@ -555,9 +541,8 @@ local function buildSettingsColumn()
     local panel = W.Panel(root, "inset")
     panel:SetPoint("TOPLEFT", SETTINGS_LEFT, CONTROLS_TOP)
     panel:SetPoint("BOTTOMRIGHT", -PAD, BOTTOM_PAD)
-    buildPanelStrip(panel, "Settings")
 
-    local y = -LIST_HEADER_HEIGHT - 12
+    local y = -SETTINGS_INNER_PAD
     y = buildGeneralSettings(panel, y)
     y = buildAuctionSettings(panel, y)
     y = buildDefaultSettings(panel, y)
@@ -567,65 +552,43 @@ end
 
 -- Drawing -------------------------------------------------------------------
 
-local function formatSummary(guild, s)
-    if not guild then
-        return "Not in a guild  ·  settings apply account-wide"
+local function formatSummary(s)
+    local synced = string.format("%d synced", s.syncedTotal)
+    if s.onlineTotal == 0 then
+        return ns.Plural(s.onlineAddon, "member") .. " with Marketplace  ·  " .. synced
     end
-    local parts = { guild }
-    if (s.onlineTotal or 0) > 0 then
-        parts[#parts + 1] = string.format("%d of %d online running Marketplace", s.onlineAddon or 0, s.onlineTotal)
-    else
-        parts[#parts + 1] = ns.Plural(s.onlineAddon or 0, "member") .. " running Marketplace"
-    end
-    parts[#parts + 1] = string.format("%d synced", s.syncedTotal or 0)
-    return table.concat(parts, "  ·  ")
+    return string.format("%d of %d online with Marketplace  ·  %s", s.onlineAddon, s.onlineTotal, synced)
 end
 
-local function drawRow(row, u, now)
+local function drawHeader(guild, summary)
+    root.headTitle:SetText(guild or NO_GUILD_TITLE)
+    root.headSummary:SetText(guild and formatSummary(summary) or "")
+end
+
+local function drawProfSlot(slot, prof)
+    slot.icon:SetShown(prof ~= false)
+    if not prof then
+        slot.skill:SetText("")
+        return
+    end
+    slot.icon:SetTexture(W.ProfessionTexture(prof.id) or UNKNOWN_PROF_ICON)
+    slot.skill:SetText(prof.skill > 0 and tostring(prof.skill) or "")
+end
+
+-- The dot is green while Marketplace is active, the name is class-coloured
+-- while online; members without the addon are dimmed as a whole.
+local function drawRow(row, u)
     row.user = u
     row:SetShown(u ~= nil)
     if not u then
         return
     end
-    local onlineState = u.online
-    local activeAddon = u.active
-    row.dot:SetShown(u.hasAddon)
-    if u.hasAddon then
-        row.dot:SetColorTexture(unpack(onlineState and Theme.online or Theme.offline))
-        row.dot:SetAlpha(u.status == "noaddon" and 0.45 or 1)
-    end
-
-    setClassIcon(row.class, u.class)
-    row.class:SetDesaturated(not onlineState or not u.hasAddon)
-    row.class:SetAlpha((onlineState and u.hasAddon) and 1 or 0.5)
-
+    row:SetAlpha(u.hasAddon and 1 or NO_ADDON_ALPHA)
+    row.dot:SetColorTexture(unpack(u.active and Theme.online or Theme.offline))
     row.name:SetText(u.name)
-    row.name:SetTextColor(unpack((onlineState and u.hasAddon) and classColor(u.class) or Theme.muted))
-    row.name:SetAlpha(NAME_ALPHA[u.status] or 1)
-
-    if u.profText ~= "" then
-        row.profs:SetText(u.profText)
-        row.profs:SetAlpha(onlineState and 0.9 or 0.65)
-    elseif activeAddon then
-        row.profs:SetText("No professions scanned")
-        row.profs:SetAlpha(0.45)
-    else
-        row.profs:SetText("")
-    end
-
-    local statusText = Data.GuildUserStatusText(u, now)
-    if activeAddon then
-        row.status:SetText("|T" .. ns.ICON .. ":12:12|t " .. statusText)
-        row.status:SetTextColor(unpack(Theme.online))
-        row.status:SetAlpha(1)
-    elseif u.status == "noaddon" then
-        row.status:SetText(statusText)
-        row.status:SetTextColor(unpack(Theme.text))
-        row.status:SetAlpha(0.8)
-    else
-        row.status:SetText(statusText)
-        row.status:SetTextColor(unpack(Theme.muted))
-        row.status:SetAlpha(STATUS_ALPHA[u.status] or 0.85)
+    row.name:SetTextColor(unpack(u.online and classColor(u.class) or Theme.muted))
+    for i, slot in ipairs(row.slots) do
+        drawProfSlot(slot, u.profSlots[i])
     end
 end
 
@@ -636,9 +599,8 @@ function GuildPanel.DrawRoster()
     local items = model.filtered
     local maxOffset = math.max(0, #items - ROWS)
     state.offset = math.max(0, math.min(state.offset, maxOffset))
-    local now = ns.Now()
     for i, row in ipairs(root.rows) do
-        drawRow(row, items[state.offset + i], now)
+        drawRow(row, items[state.offset + i])
     end
     root.scroll:Update(state.offset, ROWS, #items)
 
@@ -651,8 +613,7 @@ function GuildPanel.DrawRoster()
     else
         root.empty:SetText("")
     end
-    local countText = ns.Plural(#items, "member")
-    root.footer:SetText("Showing " .. countText .. "  ·  click a crafter to browse their recipes")
+    root.footer:SetText(ns.Plural(#items, "member"))
 end
 
 function GuildPanel.ApplyFilters()
@@ -699,7 +660,7 @@ function GuildPanel.Refresh(ctx)
     end
     local guild = ctx and ctx.guild or (IsInGuild() and GetGuildInfo("player") or nil)
     model.all, model.summary = Data.GuildUsers(ctx or {})
-    root.headSummary:SetText(formatSummary(guild, model.summary))
+    drawHeader(guild, model.summary)
     GuildPanel.ApplyFilters()
     GuildPanel.RefreshSettings()
     GuildPanel.DrawSync()

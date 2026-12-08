@@ -213,6 +213,12 @@ function W.Text(parent, size, color, justify)
     return fs
 end
 
+-- The client's icon for a profession skill line, nil where it has none.
+function W.ProfessionTexture(id)
+    local T = C_TradeSkillUI
+    return T and T.GetTradeSkillTexture and T.GetTradeSkillTexture(id)
+end
+
 function W.Line(parent, color)
     local line = parent:CreateTexture(nil, "ARTWORK")
     line:SetColorTexture(unpack(color or Theme.hairline))
