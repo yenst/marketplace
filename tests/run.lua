@@ -859,6 +859,27 @@ test("AH.FilterItems filters and sorts by query, category, craftable, and sort m
     local byID = ns.AH.FilterItems(entries, { query = "2592" })
     eq(#byID, 1); eq(byID[1].id, 2592)
 
+    -- Favorited items stay pinned to the top across every sort mode, sorted
+    -- among themselves by the active sort order.
+    local favs = { [2840] = true, [2592] = true }
+    local favPriceDesc = ns.AH.FilterItems(entries, { sort = "price_desc", favorites = favs })
+    eq(favPriceDesc[1].id, 2592, "higher-priced favorite first")
+    eq(favPriceDesc[2].id, 2840, "second favorite pinned above non-favorite 6887")
+    eq(favPriceDesc[3].id, 6887, "non-favorite follows pinned items")
+
+    local favPriceAsc = ns.AH.FilterItems(entries, { sort = "price_asc", favorites = favs })
+    eq(favPriceAsc[1].id, 2840, "lower-priced favorite first under price_asc")
+    eq(favPriceAsc[2].id, 2592)
+    eq(favPriceAsc[3].id, 6887)
+
+    local favByName = ns.AH.FilterItems(entries, { sort = "name", favorites = { [2592] = true } })
+    eq(favByName[1].id, 2592, "Wool Cloth pinned above Copper Bar when favorited")
+    eq(favByName[2].id, 2840)
+
+    local favByAge = ns.AH.FilterItems(entries, { sort = "age", favorites = { [2840] = true } })
+    eq(favByAge[1].id, 2840, "oldest item still pinned to top when favorited")
+    eq(favByAge[2].id, 6887)
+
     -- Precomputed nameLower avoids per-compare :lower() allocations.
     local precomputed = {
         { id = 1, name = "Zebra", nameLower = "zebra", price = 100 },
@@ -1383,6 +1404,89 @@ test("Data.GuildUsers suppresses Forever First Last duplicate for partial own ch
     assert(byName["Jane Doe"] and byName["Jane Doe"].status == "missing_offline", "offline guildmate without addon kept")
     eq(summary.onlineAddon, 1)
     eq(summary.onlineTotal, 2, "Billy + Billy Idol (no double count for Billy Joel)")
+end)
+
+test("Data.MailBody formats friendly notes for ready and leveling guildmates", function()
+    eq(ns.Data.MailBody("Alchemy", 285, 285, true), "You have 285 alchemy and don't have this pattern yet, enjoy!")
+    eq(ns.Data.MailBody("Alchemy", 285, 0, true), "You have alchemy and don't have this pattern yet, enjoy!")
+    eq(ns.Data.MailBody("Alchemy", 285, 210, false), "For when you get 285 alchemy, here's a pattern for you!")
+    eq(ns.Data.MailBody("First Aid", 0, 0, false), "For when you level first aid, here's a pattern for you!")
+end)
+
+test("Data.MailSuggestions matches tradeable bag patterns to guildmates and excludes self/bound/known", function()
+    local catalog = {
+        [171] = {
+            [17553] = { s = 285, t = 13480 },       -- Elixir of Mongoose (tradeable)
+            [17554] = { s = 300, t = 13481, b = 1 }, -- BoP catalog pattern
+            [17555] = { s = 290, t = 13482 },       -- only too-low guildies
+        },
+    }
+    local patternIndex = ns.Data.PatternIndex(catalog)
+    eq(patternIndex[13481].bound, true, "PatternIndex flags BoP recipes")
+    eq(patternIndex[13480].bound, nil)
+
+    local crafters = {
+        -- Current character can learn it, but must never be suggested as a mail recipient.
+        { key = "Me", name = "Me", state = "you", mine = true, professions = {
+            [171] = { id = 171, name = "Alchemy", skill = 300, recipes = {} },
+        } },
+        -- Already knows 17553.
+        { key = "Known", name = "Known", state = "addon", professions = {
+            [171] = { id = 171, name = "Alchemy", skill = 300, recipes = { [17553] = 1 } },
+        } },
+        -- Can learn 17553 (online).
+        { key = "Dan", name = "Dan", class = "MAGE", state = "addon", professions = {
+            [171] = { id = 171, name = "Alchemy", skill = 285, recipes = {} },
+        } },
+        -- Can learn 17553 (offline, stored under a secondary Forever skill-line ID).
+        { key = "Alice", name = "Alice", class = "PRIEST", state = "offline", professions = {
+            [2485] = { id = 2485, name = "Alchemy", skill = 288, recipes = {} },
+        } },
+        -- Needs higher skill for both 17553 and 17555.
+        { key = "Eve", name = "Eve", class = "DRUID", state = "offline", professions = {
+            [171] = { id = 171, name = "Alchemy", skill = 210, recipes = {} },
+        } },
+        { key = "Zed", name = "Zed", class = "WARLOCK", state = "addon", professions = {
+            [171] = { id = 171, name = "Alchemy", skill = 260, recipes = {} },
+        } },
+    }
+    local recipes = ns.Data.Index(crafters, catalog, { [171] = "Alchemy" })
+    local bags = {
+        { itemID = 99999, bag = 0, slot = 1, count = 1, name = "Hearthstone" },
+        { itemID = 13480, bag = 0, slot = 2, count = 1, name = "Recipe: Elixir of Mongoose", quality = 2 },
+        { itemID = 13480, bag = 0, slot = 3, count = 1, name = "Recipe: Elixir of Mongoose", quality = 2 }, -- duplicate copy
+        { itemID = 13481, bag = 0, slot = 4, count = 1, name = "Recipe: BoP Flask", quality = 3 },          -- BoP in catalog
+        { itemID = 13482, bag = 0, slot = 5, count = 1, name = "Recipe: Soulbound Copy", bound = true },   -- bound in bag
+        { itemID = 13482, bag = 0, slot = 6, count = 1, name = "Recipe: High Skill Potion", quality = 2 }, -- tooLow only
+    }
+
+    local suggestions = ns.Data.MailSuggestions(bags, recipes, crafters, patternIndex)
+    eq(#suggestions, 2, "only the two tradeable patterns with needy guildmates")
+    eq(suggestions[1].itemID, 13480, "pattern with ready recipients comes first")
+    eq(suggestions[1].count, 2, "duplicate bag copies collapsed with count")
+    eq(suggestions[1].canLearnCount, 2)
+    eq(suggestions[1].knownCount, 1)
+
+    local names = {}
+    for _, r in ipairs(suggestions[1].recipients) do
+        names[#names + 1] = r.name .. ":" .. (r.canLearn and "ok" or "low")
+    end
+    eq(table.concat(names, ","), "Dan:ok,Alice:ok,Zed:low,Eve:low",
+        "canLearn online-first, then tooLow highest-skill-first; self and known excluded")
+    eq(suggestions[1].recipients[1].body, "You have 285 alchemy and don't have this pattern yet, enjoy!")
+    eq(suggestions[1].recipients[3].body, "For when you get 285 alchemy, here's a pattern for you!")
+
+    -- Second recipe only has too-low recipients (Alice 288, Dan 285, Zed 260, Eve 210; Known 300 can learn!).
+    eq(suggestions[2].itemID, 13482)
+
+    -- MailRows flattens and respects collapsed state.
+    local rows = ns.Data.MailRows(suggestions, {})
+    eq(rows[1].header, true)
+    eq(rows[2].recipient.name, "Dan")
+    local collapsedRows = ns.Data.MailRows(suggestions, { [13480] = true })
+    eq(collapsedRows[1].header, true)
+    eq(collapsedRows[1].collapsed, true)
+    eq(collapsedRows[2].header, true, "collapsed recipe hides its recipient rows")
 end)
 
 print(passed .. " passed, " .. failed .. " failed")

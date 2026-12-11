@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.22
+
+- Opt-in Mail Recipe Suggestions:
+  - Added a compact Marketplace button above the mailbox (with a match count badge, and toggleable in Settings under **Mail recipe button** / **Show Mail Recipe Button**) that opens a clean EllesmereUI-styled popup listing tradeable recipe patterns in your bags and guildmates who don't know them yet.
+  - Clicking a guildmate switches to the Send Mail tab, safely attaches the pattern, and prefills the recipient, subject, and a friendly note tailored to whether they can learn it now or once they reach the required skill.
+- Auction House favorites:
+  - Star items in the Auction House tab (via the row star, right-click, or the detail panel star) to pin them to the top of the list across all sort modes, separated from the rest of the list by a subtle hairline.
+
 ## 0.1.21
 
 - Cleaner, info-first **Guild & Settings** roster:

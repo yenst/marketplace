@@ -5,6 +5,7 @@ local ADDON, ns = ...
 local DEFAULT_SETTINGS = {
     tooltips = true,
     guildTab = true,
+    mailHelper = true,
     ahTab = true,
     ahSync = true,
     ahAutoSync = true,
@@ -28,6 +29,8 @@ local function initDB()
     db.guilds = db.guilds or {}
     -- Favourite recipes (account-wide): { [recipeID] = true }.
     db.favorites = db.favorites or {}
+    -- Favourite auction items (account-wide): { [itemID] = true }.
+    db.ahFavorites = db.ahFavorites or {}
     -- Guild-shared and local Auctionator scan metadata, by realm.
     db.ah = db.ah or {}
     -- Cached item names/qualities for instant Auction House search across logins.
@@ -292,6 +295,7 @@ function handlers.PLAYER_LOGIN()
     end)
     if ns.Minimap then ns.Minimap.Init() end
     if ns.GuildTab then ns.GuildTab.Init() end
+    if ns.Mail then ns.Mail.Init() end
     if ns.SettingsPanel then ns.SettingsPanel.Init() end
     C_Timer.After(5, fixRealm)
     ns.Sync.RequestRoster()
@@ -345,6 +349,7 @@ function handlers.PLAYER_GUILD_UPDATE()
     noteGuild()
     noteRosterSelf()
     if ns.GuildTab then ns.GuildTab.Update() end
+    if ns.Mail then ns.Mail.Update() end
     if helloReady then
         ns.Sync.EnsureHello() -- joined a guild mid-session
     end
@@ -378,12 +383,34 @@ end
 
 function handlers.GET_ITEM_INFO_RECEIVED(itemID, success)
     ns.Window.ItemDataArrived(itemID, success)
+    if ns.Mail then ns.Mail.OnItemData() end
 end
 
 -- C_Item.RequestLoadItemDataByID notifies via ITEM_DATA_LOAD_RESULT rather
 -- than GET_ITEM_INFO_RECEIVED.
 function handlers.ITEM_DATA_LOAD_RESULT(itemID, success)
     ns.Window.ItemDataArrived(itemID, success)
+    if ns.Mail then ns.Mail.OnItemData() end
+end
+
+function handlers.MAIL_SHOW()
+    if ns.Mail then ns.Mail.OnMailShow() end
+end
+
+function handlers.MAIL_CLOSED()
+    if ns.Mail then ns.Mail.OnMailClosed() end
+end
+
+function handlers.MAIL_SEND_SUCCESS()
+    if ns.Mail then ns.Mail.OnMailSent() end
+end
+
+function handlers.MAIL_SEND_INFO_UPDATE()
+    if ns.Mail then ns.Mail.OnMailChanged() end
+end
+
+function handlers.BAG_UPDATE_DELAYED()
+    if ns.Mail then ns.Mail.OnBagUpdate() end
 end
 
 -- A recipe learned: scan catalog for newly learned recipes without the window.

@@ -694,13 +694,13 @@ end
 -- Pattern tooltips ---------------------------------------------------------------
 
 -- Recipe items (patterns, plans, …) to the recipe they teach:
--- { [itemID] = { recipe = recipeID, prof, skill } }.
+-- { [itemID] = { recipe = recipeID, prof, skill, bound } }.
 function Data.PatternIndex(catalog)
     local index = {}
     for profID, entries in pairs(catalog or {}) do
         for recipeID, entry in pairs(entries) do
             if entry.t and not index[entry.t] then
-                index[entry.t] = { recipe = recipeID, prof = profID, skill = entry.s or 0 }
+                index[entry.t] = { recipe = recipeID, prof = profID, skill = entry.s or 0, bound = entry.b == 1 or nil }
             end
         end
     end
@@ -1095,4 +1095,197 @@ function Data.FilterGuildUsers(list, filter)
         end
     end
     return out
+end
+
+-- Mail suggestions ---------------------------------------------------------------
+
+local KNOWN_PROF_NAMES = {}
+for _, p in ipairs(Data.KNOWN_PROFESSIONS) do
+    KNOWN_PROF_NAMES[p.id] = p.name
+end
+
+local function profNameFor(profID, recipe, names)
+    if recipe and recipe.profName and recipe.profName ~= "" then
+        return recipe.profName
+    end
+    if names and names[profID] and names[profID] ~= "" then
+        return names[profID]
+    end
+    return KNOWN_PROF_NAMES[profID]
+end
+
+-- Looks up a crafter's profession by canonical ID, falling back to matching
+-- profession name when Forever stored a child/expansion skill-line ID.
+local function crafterProfession(crafter, profID, profName)
+    local profs = crafter and crafter.professions
+    if not profs then
+        return nil
+    end
+    if profs[profID] then
+        return profs[profID]
+    end
+    if not profName then
+        return nil
+    end
+    local best
+    for _, p in pairs(profs) do
+        if p.name == profName and (not best or (p.skill or 0) > (best.skill or 0)) then
+            best = p
+        end
+    end
+    return best
+end
+
+-- Friendly explanation prefilled into the mail body when sending a pattern
+-- to a guildmate who can learn it now or once they reach its required skill.
+function Data.MailBody(profName, requiredSkill, personSkill, canLearn)
+    local prof = (profName and profName ~= "" and profName or "this profession"):lower()
+    if canLearn then
+        if personSkill and personSkill > 0 then
+            return string.format("You have %d %s and don't have this pattern yet, enjoy!", personSkill, prof)
+        end
+        return string.format("You have %s and don't have this pattern yet, enjoy!", prof)
+    end
+    if requiredSkill and requiredSkill > 0 then
+        return string.format("For when you get %d %s, here's a pattern for you!", requiredSkill, prof)
+    end
+    return string.format("For when you level %s, here's a pattern for you!", prof)
+end
+
+local function compareMailRecipients(a, b)
+    if a.canLearn ~= b.canLearn then
+        return a.canLearn
+    end
+    if not a.canLearn and (a.skill or 0) ~= (b.skill or 0) then
+        return (a.skill or 0) > (b.skill or 0)
+    end
+    if a.online ~= b.online then
+        return a.online
+    end
+    return a.name < b.name
+end
+
+local function mailRecipients(recipe, crafters, profID, profName, requiredSkill)
+    local knows, knownCount = {}, 0
+    for _, c in ipairs(recipe and recipe.crafters or {}) do
+        knows[c.key] = true
+        knownCount = knownCount + 1
+    end
+    local recipients, canLearnCount = {}, 0
+    for _, c in ipairs(crafters or {}) do
+        local p = c.state ~= "you" and not knows[c.key] and crafterProfession(c, profID, profName)
+        if p then
+            local skill = p.skill or 0
+            local canLearn = skill >= (requiredSkill or 0)
+            if canLearn then
+                canLearnCount = canLearnCount + 1
+            end
+            recipients[#recipients + 1] = {
+                key = c.key,
+                name = c.name,
+                class = c.class,
+                state = c.state,
+                online = online(c.state),
+                mine = c.mine == true,
+                skill = skill,
+                canLearn = canLearn,
+                body = Data.MailBody(profName, requiredSkill, skill, canLearn),
+            }
+        end
+    end
+    table.sort(recipients, compareMailRecipients)
+    return recipients, canLearnCount, knownCount
+end
+
+local function collectBagPatterns(bagItems, patternIndex)
+    local byId, order = {}, {}
+    for _, item in ipairs(bagItems or {}) do
+        local pattern = item.itemID and patternIndex and patternIndex[item.itemID]
+        if pattern and not item.bound and not pattern.bound then
+            local entry = byId[item.itemID]
+            if entry then
+                entry.count = entry.count + (item.count or 1)
+            else
+                entry = {
+                    itemID = item.itemID,
+                    pattern = pattern,
+                    bag = item.bag,
+                    slot = item.slot,
+                    count = item.count or 1,
+                    name = item.name,
+                    icon = item.icon,
+                    quality = item.quality,
+                    hyperlink = item.hyperlink,
+                }
+                byId[item.itemID] = entry
+                order[#order + 1] = entry
+            end
+        end
+    end
+    return order
+end
+
+local function compareSuggestions(a, b)
+    local aReady, bReady = a.canLearnCount > 0, b.canLearnCount > 0
+    if aReady ~= bReady then
+        return aReady
+    end
+    return a.name < b.name
+end
+
+-- Tradeable recipe items in bags that at least one guildmate (excluding the
+-- current character) has the profession for and hasn't learned yet.
+--   bagItems = { { itemID, bag, slot, count, name, icon, quality, bound, hyperlink }, ... }
+--   recipes  = Data.Index recipes, crafters = Data.Crafters list
+--   patternIndex = Data.PatternIndex(ns.RecipeDB)
+-- Returns { { itemID, recipeID, prof, profName, skill, name, icon, quality,
+--             hyperlink, bag, slot, count, knownCount, canLearnCount,
+--             recipients = { { key, name, class, state, online, mine, skill,
+--                              canLearn, body }, ... } }, ... }.
+function Data.MailSuggestions(bagItems, recipes, crafters, patternIndex, profNames)
+    local bagPatterns = collectBagPatterns(bagItems, patternIndex)
+    local suggestions = {}
+    for _, item in ipairs(bagPatterns) do
+        local pattern = item.pattern
+        local recipe = recipes and recipes[pattern.recipe]
+        local profName = profNameFor(pattern.prof, recipe, profNames) or ("Profession " .. pattern.prof)
+        local recipients, canLearnCount, knownCount = mailRecipients(recipe, crafters, pattern.prof, profName, pattern.skill)
+        if #recipients > 0 then
+            suggestions[#suggestions + 1] = {
+                itemID = item.itemID,
+                recipeID = pattern.recipe,
+                prof = pattern.prof,
+                profName = profName,
+                skill = pattern.skill or 0,
+                name = (item.name and item.name ~= "") and item.name or ("Item " .. item.itemID),
+                icon = item.icon,
+                quality = item.quality or 1,
+                hyperlink = item.hyperlink,
+                bag = item.bag,
+                slot = item.slot,
+                count = item.count,
+                knownCount = knownCount,
+                canLearnCount = canLearnCount,
+                recipients = recipients,
+            }
+        end
+    end
+    table.sort(suggestions, compareSuggestions)
+    return suggestions
+end
+
+-- Flattens mail suggestions into header + recipient rows for a scrollable list.
+--   collapsed = { [itemID] = true } (optional)
+function Data.MailRows(suggestions, collapsed)
+    local rows = {}
+    for _, s in ipairs(suggestions or {}) do
+        local isCollapsed = collapsed and collapsed[s.itemID] == true or false
+        rows[#rows + 1] = { header = true, suggestion = s, collapsed = isCollapsed }
+        if not isCollapsed then
+            for _, r in ipairs(s.recipients) do
+                rows[#rows + 1] = { recipient = r, suggestion = s }
+            end
+        end
+    end
+    return rows
 end

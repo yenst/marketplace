@@ -150,6 +150,48 @@ end
 
 -- Shared small UI helpers ---------------------------------------------------
 
+local function ahFavorites()
+    if not ns.db then
+        return nil
+    end
+    ns.db.ahFavorites = ns.db.ahFavorites or {}
+    return ns.db.ahFavorites
+end
+
+local function isFavorite(itemID)
+    local favs = itemID and ns.db and ns.db.ahFavorites
+    return favs and favs[itemID] == true or false
+end
+
+local function filterOpts()
+    return {
+        query = state.query,
+        classID = state.classID,
+        craftableOnly = state.craftableOnly,
+        sort = state.sort,
+        favorites = ns.db and ns.db.ahFavorites,
+    }
+end
+
+local function setStar(tex, on, offAlpha)
+    if C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("auctionhouse-icon-favorite") then
+        tex:SetAtlas(on and "auctionhouse-icon-favorite" or "auctionhouse-icon-favorite-off")
+        tex:SetDesaturated(false)
+        tex:SetAlpha(on and 1 or (offAlpha or 0.5))
+    else
+        tex:SetTexture("Interface\\Common\\ReputationStar")
+        tex:SetTexCoord(0, 0.5, 0, 0.5)
+        tex:SetDesaturated(not on)
+        tex:SetAlpha(on and 1 or (offAlpha or 0.35))
+    end
+end
+
+local function paintRowStar(row, hovered)
+    local fav = row.entry and isFavorite(row.entry.id) or false
+    setStar(row.star, fav, hovered and 0.65 or 0.25)
+    row.star:SetShown(fav or hovered)
+end
+
 local function hoverTexture(frame)
     local tex = frame:CreateTexture(nil, "BACKGROUND")
     tex:SetAllPoints()
@@ -364,8 +406,8 @@ local function buildListHeader(list)
     root.colItem = columnHeaderButton(header, "Item", 120, "LEFT", function()
         setSort("name")
     end)
-    root.colItem:SetPoint("TOPLEFT", 28, 0)
-    root.colItem:SetPoint("BOTTOMLEFT", 28, 0)
+    root.colItem:SetPoint("TOPLEFT", 46, 0)
+    root.colItem:SetPoint("BOTTOMLEFT", 46, 0)
 
     root.colPrice = columnHeaderButton(header, "Price", 100, "RIGHT", function()
         setSort(state.sort == "price_desc" and "price_asc" or "price_desc")
@@ -396,9 +438,42 @@ local function buildListRow(list, index)
     row.selectedBg:SetAllPoints()
     row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
 
+    row.starBtn = CreateFrame("Button", nil, row)
+    row.starBtn:SetSize(18, 20)
+    row.starBtn:SetPoint("LEFT", 4, 0)
+    row.star = row.starBtn:CreateTexture(nil, "ARTWORK")
+    row.star:SetSize(13, 13)
+    row.star:SetPoint("CENTER")
+    row.starBtn:SetScript("OnEnter", function()
+        row.hover:Show()
+        paintRowStar(row, true)
+        if row.entry then
+            GameTooltip:SetOwner(row.starBtn, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(isFavorite(row.entry.id) and "Remove from favorites" or "Pin to top", 1, 1, 1)
+            GameTooltip:AddLine("Pinned items stay at the top of the Auction House list.", 0.7, 0.7, 0.7, true)
+            GameTooltip:Show()
+        end
+    end)
+    row.starBtn:SetScript("OnLeave", function()
+        row.hover:Hide()
+        paintRowStar(row, false)
+        GameTooltip:Hide()
+    end)
+    row.starBtn:SetScript("OnClick", function()
+        hideMenus()
+        if row.entry then
+            AuctionTab.ToggleFavorite(row.entry.id)
+        end
+    end)
+
+    row.favSep = W.Line(row, Theme.hairline)
+    row.favSep:SetPoint("BOTTOMLEFT")
+    row.favSep:SetPoint("BOTTOMRIGHT")
+    row.favSep:Hide()
+
     row.icon = row:CreateTexture(nil, "ARTWORK")
     row.icon:SetSize(16, 16)
-    row.icon:SetPoint("LEFT", 6, 0)
+    row.icon:SetPoint("LEFT", 24, 0)
     row.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
     row.price = W.Text(row, 11, Theme.text, "RIGHT")
@@ -419,6 +494,7 @@ local function buildListRow(list, index)
 
     row:SetScript("OnEnter", function(self)
         self.hover:Show()
+        paintRowStar(self, true)
         if self.entry then
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
             GameTooltip:SetItemByID(self.entry.id)
@@ -427,11 +503,17 @@ local function buildListRow(list, index)
     end)
     row:SetScript("OnLeave", function(self)
         self.hover:Hide()
+        paintRowStar(self, false)
         GameTooltip:Hide()
     end)
-    row:SetScript("OnClick", function(self)
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    row:SetScript("OnClick", function(self, button)
         hideMenus()
         if not self.entry then
+            return
+        end
+        if button == "RightButton" then
+            AuctionTab.ToggleFavorite(self.entry.id)
             return
         end
         if IsModifiedClick and (IsModifiedClick("CHATLINK") or IsModifiedClick("DRESSUP")) then
@@ -506,15 +588,34 @@ local function buildDetail()
 
     root.detailName = W.Text(panel, 14)
     root.detailName:SetPoint("TOPLEFT", tile, "TOPRIGHT", 12, -2)
-    root.detailName:SetPoint("RIGHT", panel, "RIGHT", -240, 0)
+    root.detailName:SetPoint("RIGHT", panel, "RIGHT", -178, 0)
 
     root.detailMeta = W.Text(panel, 11, Theme.muted)
     root.detailMeta:SetPoint("TOPLEFT", root.detailName, "BOTTOMLEFT", 0, -4)
-    root.detailMeta:SetPoint("RIGHT", panel, "RIGHT", -240, 0)
+    root.detailMeta:SetPoint("RIGHT", panel, "RIGHT", -178, 0)
 
     root.detailPrice = W.Text(panel, 12, Theme.text)
     root.detailPrice:SetPoint("TOPLEFT", root.detailMeta, "BOTTOMLEFT", 0, -4)
-    root.detailPrice:SetPoint("RIGHT", panel, "RIGHT", -240, 0)
+    root.detailPrice:SetPoint("RIGHT", panel, "RIGHT", -178, 0)
+
+    local fav = CreateFrame("Button", nil, panel)
+    fav:SetSize(22, 22)
+    fav:SetPoint("TOPRIGHT", -148, -12)
+    fav.star = fav:CreateTexture(nil, "ARTWORK")
+    fav.star:SetAllPoints()
+    fav:SetScript("OnClick", function()
+        if state.selected then
+            AuctionTab.ToggleFavorite(state.selected)
+        end
+    end)
+    fav:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(isFavorite(state.selected) and "Remove from favorites" or "Add to favorites", 1, 1, 1)
+        GameTooltip:AddLine("Favorites are pinned to the top of the Auction House list. Right-click an item or click its star to do the same.", 0.7, 0.7, 0.7, true)
+        GameTooltip:Show()
+    end)
+    fav:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    root.favorite = fav
 
     -- Jump straight to the crafting recipe when the item is craftable.
     root.viewRecipe = W.Button(panel, "View Recipe", 104, 24, function()
@@ -894,13 +995,17 @@ function AuctionTab.DrawList()
     local items = model.items
     state.offset = math.max(0, math.min(state.offset, math.max(0, #items - ROWS)))
     for i, row in ipairs(root.rows) do
-        local e = items[state.offset + i]
+        local idx = state.offset + i
+        local e = items[idx]
         row.entry = e
         row:SetShown(e ~= nil)
         if e then
             if not e.name then
                 requestItemLoad(e.id)
             end
+            paintRowStar(row, false)
+            local nextEntry = items[idx + 1]
+            row.favSep:SetShown(isFavorite(e.id) and nextEntry ~= nil and not isFavorite(nextEntry.id))
             row.icon:SetTexture(e.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
             local label = e.name or ("Item #" .. e.id)
             local craftTag = e.craftable and (Theme.Hex(Theme.accent) .. " · craft|r") or ""
@@ -949,11 +1054,13 @@ function AuctionTab.DrawDetail()
     root.detailName:SetShown(has)
     root.detailMeta:SetShown(has)
     root.detailPrice:SetShown(has)
+    root.favorite:SetShown(has)
     root.viewRecipe:SetShown(has and e.craftable)
     root.shop:SetShown(has and AH.HasAuctionator())
     if not has then
         return
     end
+    setStar(root.favorite.star, isFavorite(e.id))
     root.detailIcon:SetTexture(e.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
     root.detailTile:SetQuality(e.quality)
     local name = e.name or ("Item #" .. e.id)
@@ -1007,6 +1114,17 @@ function AuctionTab.DrawSync()
     root.syncButton:SetDisabled(not inGuild or busy)
 end
 
+function AuctionTab.ToggleFavorite(itemID)
+    local favs = itemID and ahFavorites()
+    if not favs then
+        return
+    end
+    favs[itemID] = not favs[itemID] or nil
+    if root then
+        AuctionTab.ApplyFilters()
+    end
+end
+
 function AuctionTab.SetSort(sortID)
     if not AH.SortInfo(sortID) then
         return
@@ -1046,7 +1164,7 @@ function AuctionTab.ApplyFilters()
     local sortInfo = AH.SortInfo(state.sort) or AH.SORTS[1]
     root.sort:SetLabel(sortInfo.buttonLabel)
 
-    model.items = AH.FilterItems(model.entries, state)
+    model.items = AH.FilterItems(model.entries, filterOpts())
     ensureSelection()
     AuctionTab.DrawList()
     AuctionTab.DrawDetail()
@@ -1066,7 +1184,7 @@ local function queueRedraw()
         end
         drawHeader()
         if (state.query or "") ~= "" or state.sort == "name" then
-            model.items = AH.FilterItems(model.entries, state)
+            model.items = AH.FilterItems(model.entries, filterOpts())
             ensureSelection()
         end
         AuctionTab.DrawList()

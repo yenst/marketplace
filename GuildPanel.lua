@@ -441,6 +441,13 @@ local function buildGeneralSettings(panel, y)
             if ns.GuildTab then ns.GuildTab.Update() end
         end,
         "Show the Marketplace side tab on Blizzard's Guild & Communities window.")
+    y = addSettingToggle(panel, "Mail recipe button", y,
+        function() return settings().mailHelper ~= false end,
+        function(v)
+            settings().mailHelper = v
+            if ns.Mail then ns.Mail.Update() end
+        end,
+        "Show the opt-in Marketplace button on the mailbox to suggest guildmates who can learn recipes in your bags.")
     y = addSettingToggle(panel, "Sync debug output", y,
         function() return settings().debug == true end,
         function(v) settings().debug = v end,

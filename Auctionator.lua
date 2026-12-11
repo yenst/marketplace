@@ -1503,15 +1503,16 @@ local function matchesQuery(entry, needle, checkID)
     return checkID and tostring(entry.id):find(needle, 1, true) ~= nil or false
 end
 
--- Filters and sorts AH browser entries.
+-- Filters and sorts AH browser entries, pinning favorited items to the top.
 --   entries = { { id, price, age, classID, name, nameLower, craftable }, ... }
---   opts    = { query, classID, craftableOnly, sort }
+--   opts    = { query, classID, craftableOnly, sort, favorites = { [itemID] = true } }
 function AH.FilterItems(entries, opts)
     opts = opts or {}
     local needle = (opts.query or ""):match("^%s*(.-)%s*$"):lower()
     local checkID = needle ~= "" and needle:find("%d") ~= nil
     local wantClass = opts.classID
     local craftOnly = opts.craftableOnly == true
+    local favorites = opts.favorites
     local out = {}
     for _, e in ipairs(entries or {}) do
         local classOk = wantClass == nil or wantClass == "all" or e.classID == wantClass
@@ -1522,6 +1523,13 @@ function AH.FilterItems(entries, opts)
     end
     local sortMode = opts.sort or "price_desc"
     table.sort(out, function(a, b)
+        if favorites then
+            local fa = favorites[a.id] == true
+            local fb = favorites[b.id] == true
+            if fa ~= fb then
+                return fa
+            end
+        end
         if sortMode == "price_asc" then
             if a.price ~= b.price then return a.price < b.price end
         elseif sortMode == "name" then

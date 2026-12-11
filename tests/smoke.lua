@@ -1165,6 +1165,36 @@ do
     win.member.scripts.OnClick(win.member)
     win.memberMenu.rows[1].scripts.OnClick(win.memberMenu.rows[1])
 
+    -- Auction House item favorites: pin via row star, right-click, or detail star.
+    win.ahTab:Fire("OnClick")
+    flush()
+    assert(win.ah.shown and win.ah.rows[1].shown and win.ah.rows[2].shown, "AH tab lists items for favorite test")
+    local firstID = win.ah.rows[1].entry.id
+    local secondID = win.ah.rows[2].entry.id
+    assert(firstID ~= secondID, "at least two distinct AH items present")
+    assert(not win.ah.rows[1].favSep.shown, "no pinned separator before favoriting")
+
+    -- Click the second row's star button -> pins it to row 1 with separator below it.
+    win.ah.rows[2].starBtn:Fire("OnClick")
+    assert(MarketplaceDB.ahFavorites[secondID] == true, "clicking row star persists item in ahFavorites")
+    assert(win.ah.rows[1].entry.id == secondID, "favorited AH item is pinned to the top")
+    assert(win.ah.rows[1].star.shown, "favorited row shows star icon")
+    assert(win.ah.rows[1].favSep.shown, "separator divides pinned favorites from the rest of the list")
+
+    -- Select pinned item and unfavorite via the detail panel's star button.
+    win.ah.rows[1]:Fire("OnClick", "LeftButton")
+    win.ah.favorite:Fire("OnEnter"); win.ah.favorite:Fire("OnLeave")
+    win.ah.favorite:Fire("OnClick")
+    assert(not MarketplaceDB.ahFavorites[secondID], "detail star removes item from ahFavorites")
+    assert(win.ah.rows[1].entry.id == firstID, "unfavorited item returns to its normal sorted position")
+
+    -- Right-clicking a row also toggles favorite.
+    win.ah.rows[2]:Fire("OnClick", "RightButton")
+    assert(MarketplaceDB.ahFavorites[secondID] == true, "right-clicking AH row pins item")
+    assert(win.ah.rows[1].entry.id == secondID, "right-clicked item pins to top")
+    win.ah.rows[1]:Fire("OnClick", "RightButton")
+    assert(not MarketplaceDB.ahFavorites[secondID], "right-clicking pinned row unpins item")
+
     MarketplaceDB.settings.guildTab = false
     ns.GuildTab.Update()
     flush()
@@ -1224,6 +1254,141 @@ do
     assert(ns.Theme.accent[2] == 0.82, "OnLooksChanged updates Theme.accent live")
     assert(testWin.title.text:find("0dd19e", 1, true), "window title accent updates live")
     assert(testBtn and testDrop and testIconBtn and testSearch and testTile, "skinned test widgets created")
+
+    -- Opt-in Mail Recipe Suggestions: button on MailFrame, popup on click,
+    -- switches to Send Mail tab, safely attaches via PickupContainerItem +
+    -- ClickSendMailItemButton, and prefills recipient/subject/body.
+    _G.MailFrame = CreateFrame("Frame", "MailFrame", UIParent)
+    _G.InboxFrame = CreateFrame("Frame", "InboxFrame", MailFrame)
+    _G.SendMailFrame = CreateFrame("Frame", "SendMailFrame", MailFrame)
+    SendMailFrame:Hide()
+    _G.MailFrameTab2 = CreateFrame("Button", "MailFrameTab2", MailFrame)
+    _G.SendMailNameEditBox = CreateFrame("EditBox", "SendMailNameEditBox", SendMailFrame)
+    _G.SendMailSubjectEditBox = CreateFrame("EditBox", "SendMailSubjectEditBox", SendMailFrame)
+    _G.SendMailBodyEditBox = CreateFrame("EditBox", "SendMailBodyEditBox", SendMailFrame)
+
+    local tabClicked, canSendCalls, clearSendCalls, pickupCalls, attachCalls = 0, 0, 0, 0, 0
+    local cursorItem, attachedLink
+    _G.MailFrameTab_OnClick = function(_, tab)
+        tabClicked = tab
+        if tab == 2 then
+            InboxFrame:Hide()
+            SendMailFrame:Show()
+        end
+    end
+    _G.SendMailFrame_CanSend = function() canSendCalls = canSendCalls + 1 end
+    _G.ClearSendMail = function()
+        clearSendCalls = clearSendCalls + 1
+        attachedLink = nil
+    end
+    _G.ClearCursor = function() cursorItem = nil end
+    _G.GetSendMailItem = function(i) return i == 1 and attachedLink and "Recipe: Pattern" or nil end
+    _G.GetSendMailItemLink = function(i) return i == 1 and attachedLink or nil end
+    _G.ClickSendMailItemButton = function()
+        attachCalls = attachCalls + 1
+        if cursorItem then
+            attachedLink = cursorItem.hyperlink
+            cursorItem = nil
+        end
+    end
+
+    -- Find a real tradeable Alchemy pattern in RecipeDB (skill > 100, non-BoP).
+    local sampleItemID, sampleRecipeID, sampleSkill
+    for recipeID, entry in pairs(ns.RecipeDB[171]) do
+        if entry.t and not entry.b and (entry.s or 0) >= 200 then
+            sampleItemID, sampleRecipeID, sampleSkill = entry.t, recipeID, entry.s
+            break
+        end
+    end
+    assert(sampleItemID, "found a tradeable high-skill Alchemy pattern in RecipeDB")
+
+    -- Give Dan enough Alchemy skill to learn it and Eve too little skill.
+    local gname = GetGuildInfo("player")
+    MarketplaceDB.guilds[gname]["Dan-Mirage"].professions[171] = {
+        id = 171, name = "Alchemy", skill = sampleSkill, maxSkill = 300, recipes = {},
+    }
+    MarketplaceDB.guilds[gname]["Eve-Mirage"].professions[171] = {
+        id = 171, name = "Alchemy", skill = 50, maxSkill = 150, recipes = {},
+    }
+    ns.Window.Refresh()
+
+    local bagSlots = {
+        [1] = {
+            itemID = sampleItemID, stackCount = 1, quality = 2, isBound = false,
+            itemName = "Recipe: Guild Elixir", iconFileID = 134939,
+            hyperlink = "|cff1eff00|Hitem:" .. sampleItemID .. "::::::::60:::::|h[Recipe: Guild Elixir]|h|r",
+        },
+        [2] = {
+            itemID = sampleItemID, stackCount = 1, quality = 2, isBound = true,
+            itemName = "Recipe: Soulbound Copy", iconFileID = 134939,
+        },
+    }
+    _G.C_Container = {
+        GetContainerNumSlots = function(bag) return bag == 0 and 2 or 0 end,
+        GetContainerItemInfo = function(bag, slot) return bag == 0 and bagSlots[slot] or nil end,
+        PickupContainerItem = function(bag, slot)
+            pickupCalls = pickupCalls + 1
+            cursorItem = bag == 0 and bagSlots[slot] or nil
+        end,
+    }
+
+    fire("MAIL_SHOW")
+    local mailBtn = ns.Mail.Button()
+    assert(mailBtn and mailBtn.shown, "MAIL_SHOW displays the opt-in Marketplace button on MailFrame")
+    assert(mailBtn.text.text:find("(1)", 1, true), "launcher button displays recipe count badge")
+    assert(not (ns.Mail.Popup() and ns.Mail.Popup().shown), "popup stays closed until user clicks the button")
+
+    -- Clicking the button opens the popup with header + Dan (can learn) + Eve (needs skill).
+    mailBtn:Fire("OnClick")
+    local mailPop = ns.Mail.Popup()
+    assert(mailPop and mailPop.shown, "clicking launcher opens Mail Recipes popup")
+    assert(mailPop.rows[1].shown and mailPop.rows[1].item.header, "row 1 is the recipe header")
+    assert(mailPop.rows[2].shown and mailPop.rows[2].item.recipient.name == "Dan", "row 2 is Dan (can learn)")
+    assert(mailPop.rows[3].shown and mailPop.rows[3].item.recipient.name == "Eve", "row 3 is Eve (needs skill)")
+
+    -- Hover tooltips on header and recipient rows don't error.
+    mailPop.rows[1]:Fire("OnEnter"); mailPop.rows[1]:Fire("OnLeave")
+    mailPop.rows[2]:Fire("OnEnter"); mailPop.rows[2]:Fire("OnLeave")
+
+    -- Click Dan: switches to Send Mail tab, attaches recipe, prefills ready-to-learn body.
+    mailPop.rows[2]:Fire("OnClick")
+    assert(tabClicked == 2 and SendMailFrame.shown, "clicking a recipient switches to Send Mail tab")
+    assert(pickupCalls == 1 and attachCalls == 1 and attachedLink ~= nil, "attaches bag recipe safely via PickupContainerItem")
+    assert(SendMailNameEditBox.text == "Dan", "prefills recipient name")
+    assert(SendMailSubjectEditBox.text == "Recipe: Guild Elixir", "prefills subject with pattern name")
+    assert(SendMailBodyEditBox.text == ("You have " .. sampleSkill .. " alchemy and don't have this pattern yet, enjoy!"),
+        "prefills ready-to-learn explanation in mail body")
+    assert(canSendCalls >= 1, "notifies SendMailFrame_CanSend")
+
+    -- Click Eve while same recipe is already attached: reuses attachment, updates body for leveling.
+    mailPop.rows[3]:Fire("OnClick")
+    assert(pickupCalls == 1 and attachCalls == 1 and clearSendCalls == 0, "keeps existing attachment when switching recipients for same recipe")
+    assert(SendMailNameEditBox.text == "Eve", "switches recipient to Eve")
+    assert(SendMailBodyEditBox.text == ("For when you get " .. sampleSkill .. " alchemy, here's a pattern for you!"),
+        "prefills leveling explanation in mail body")
+
+    -- Clicking recipe header collapses and re-expands recipients.
+    mailPop.rows[1]:Fire("OnClick")
+    assert(not mailPop.rows[2].shown, "clicking recipe header collapses recipient rows")
+    mailPop.rows[1]:Fire("OnClick")
+    assert(mailPop.rows[2].shown, "clicking recipe header again expands recipient rows")
+
+    -- Sending clears item from bag -> MAIL_SEND_SUCCESS refreshes popup to empty state.
+    bagSlots[1] = nil
+    attachedLink = nil
+    fire("MAIL_SEND_SUCCESS")
+    assert(not mailBtn.text.text:find("(", 1, true), "badge clears once no recipes remain in bags")
+    assert(mailPop.empty.shown, "empty state shown once bag recipes are sent")
+
+    -- Closing mailbox closes popup; mailHelper setting hides/restores launcher.
+    fire("MAIL_CLOSED")
+    assert(not mailPop.shown, "MAIL_CLOSED hides Mail Recipes popup")
+    MarketplaceDB.settings.mailHelper = false
+    ns.Mail.Update()
+    assert(not mailBtn.shown, "disabling mailHelper hides Mail Recipe button")
+    MarketplaceDB.settings.mailHelper = true
+    ns.Mail.Update()
+    assert(mailBtn.shown, "re-enabling mailHelper restores Mail Recipe button")
 end
 
 print("smoke test passed")

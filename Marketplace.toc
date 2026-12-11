@@ -25,6 +25,7 @@ AuctionTab.lua
 GuildPanel.lua
 Window.lua
 GuildTab.lua
+Mail.lua
 Tooltip.lua
 Minimap.lua
 Settings.lua

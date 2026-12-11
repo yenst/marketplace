@@ -7,7 +7,7 @@ local SettingsPanel = {}
 ns.SettingsPanel = SettingsPanel
 
 local PANEL_WIDTH = 440
-local PANEL_HEIGHT = 440
+local PANEL_HEIGHT = 470
 local LEFT_PAD = 16
 local COL_OFFSET = 220
 local ROW_GAP = -4
@@ -206,6 +206,17 @@ local function buildPanel()
             end
         end,
         "Show the Marketplace side tab on Blizzard's Guild & Communities window.",
+        "Show Mail Recipe Button",
+        function() return settings().mailHelper ~= false end,
+        function(v)
+            settings().mailHelper = v
+            if ns.Mail then
+                ns.Mail.Update()
+            end
+        end,
+        "Show the opt-in Marketplace button on the mailbox to suggest guildmates who can learn recipes in your bags.")
+
+    makeCheckbox(
         "Sync Debug Output",
         function() return settings().debug == true end,
         function(v) settings().debug = v end,
