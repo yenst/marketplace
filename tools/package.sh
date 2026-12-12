@@ -16,7 +16,8 @@ for lib in LibStub CallbackHandler-1.0 LibDataBroker-1.1 LibDBIcon-1.0; do
 done
 
 lua5.1 tests/run.lua
-lua5.1 tests/smoke.lua > /dev/null && echo "smoke OK"
+lua5.1 tests/smoke.lua > /dev/null
+echo "smoke OK"
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT

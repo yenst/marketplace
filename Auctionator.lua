@@ -9,7 +9,6 @@ ns.AH = AH
 local CALLER = "Marketplace"
 local DAY_SECONDS = 86400
 local DEFAULT_SCAN_DAY_0 = 1577826000 -- Jan 1, 2020 UTC (Auctionator's default epoch)
-local FULL_SCAN_MIN_ITEMS = 20
 local SCAN_DEBOUNCE = 2
 local READ_BATCH = 200
 local MERGE_BATCH = 400
@@ -20,22 +19,6 @@ local SLICE_BUDGET_MS = 1.5
 local BG_SLICE_DELAY = 0.02
 local COMBAT_RETRY_WAIT = 1
 local SCAN_COUNT_CAP = 100
-
-AH.SORTS = {
-    { id = "price_desc", label = "Price: High to Low", buttonLabel = "Sort: Price (high)" },
-    { id = "price_asc", label = "Price: Low to High", buttonLabel = "Sort: Price (low)" },
-    { id = "name", label = "Name", buttonLabel = "Sort: Name" },
-    { id = "age", label = "Age: Newest", buttonLabel = "Sort: Age" },
-}
-
-local SORT_BY_ID = {}
-for _, info in ipairs(AH.SORTS) do
-    SORT_BY_ID[info.id] = info
-end
-
-function AH.SortInfo(id)
-    return SORT_BY_ID[id]
-end
 
 -- Public Auctionator API wrappers -------------------------------------------
 
@@ -115,6 +98,8 @@ end
 local function dayFromTime(ts)
     return math.floor(((ts or ns.Now()) - scanDay0()) / DAY_SECONDS)
 end
+
+AH.DayFromTime = dayFromTime
 
 local function timeFromDay(day)
     return scanDay0() + day * DAY_SECONDS
@@ -239,9 +224,7 @@ local function mergeDatabaseEntry(prices, days, exactSet, id, isExact, price, da
     if isExact then
         exactSet[id] = true
         prices[id] = price
-        if day then
-            days[id] = day
-        end
+        days[id] = day
         return isNew
     end
     if exactSet[id] then
@@ -249,8 +232,8 @@ local function mergeDatabaseEntry(prices, days, exactSet, id, isExact, price, da
     end
     if isNew or price < prices[id] then
         prices[id] = price
-    end
-    if day and (not days[id] or day > days[id]) then
+        days[id] = day
+    elseif price == prices[id] and day and (not days[id] or day > days[id]) then
         days[id] = day
     end
     return isNew
@@ -316,19 +299,12 @@ function AH.MarkDirty()
     activeBest = nil
 end
 
--- Fast O(1) best known scan timestamp without scanning Auctionator's DB.
--- Uses saved local/guild timestamps plus any cached DB read's day floor.
+-- Only a completed scan or a dated guild transfer advances the sync clock.
+-- A single-item search can advance the database's most recent day.
 function AH.KnownStamp()
-    local store = AH.Store(false)
-    local localAt = (store and store.localScannedAt) or 0
     local saved = savedSnapshot()
-    local savedAt = (saved and saved.scannedAt) or 0
-    local cachedAt = 0
-    local db = databaseTable()
-    if cachedRead and cachedRead.db == db and cachedRead.realm == AH.RealmKey() then
-        cachedAt = cachedRead.result.scannedAt or 0
-    end
-    return math.max(localAt, savedAt, cachedAt)
+    local savedAt = saved and saved.days and saved.scannedAt or 0
+    return math.max(currentLocalAt(), savedAt)
 end
 
 -- True when BestSnapshot can be served without reading Auctionator's DB.
@@ -661,14 +637,17 @@ local function writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay)
     return true
 end
 
-local function importOneEntry(db, dbObj, id, price, importDay, todayDay, localAt, scannedAt)
+local function importOneEntry(db, dbObj, id, price, importDay, todayDay, days)
     if type(id) ~= "number" or type(price) ~= "number" or price <= 0 then
         return 0, 0
     end
     local key = tostring(id)
     local existingDay = entryMaxDay(db[key])
-    local localNewer = existingDay and (existingDay > importDay or (existingDay == importDay and localAt > scannedAt))
-    if localNewer then
+    if days then
+        importDay = days[id]
+    end
+    -- Day precision cannot establish which of two same-day observations won.
+    if not importDay or importDay > todayDay or (existingDay and existingDay >= importDay) then
         return 0, 1
     end
     if writeAuctionatorEntry(db, dbObj, key, price, importDay, todayDay) then
@@ -684,7 +663,9 @@ local function finishImportSlice()
     end
 end
 
-function AH.ImportToAuctionator(prices, scannedAt)
+-- prices[id] is copper, days[id] is optional observation history.
+-- Returns imported and skipped item counts.
+function AH.ImportToAuctionator(prices, scannedAt, days)
     local db = databaseTable()
     if not db or type(prices) ~= "table" then
         return 0, 0
@@ -692,13 +673,12 @@ function AH.ImportToAuctionator(prices, scannedAt)
     local dbObj = auctionatorDBObject()
     local importDay = dayFromTime(scannedAt)
     local todayDay = dayFromTime(ns.Now())
-    local localAt = currentLocalAt()
     local imported, skipped = 0, 0
 
     importing = true
     local ok = pcall(function()
         for id, price in pairs(prices) do
-            local imp, skp = importOneEntry(db, dbObj, id, price, importDay, todayDay, localAt, scannedAt)
+            local imp, skp = importOneEntry(db, dbObj, id, price, importDay, todayDay, days)
             imported = imported + imp
             skipped = skipped + skp
         end
@@ -712,14 +692,14 @@ end
 
 -- Time-sliced Auctionator DB import so large guild syncs never freeze the UI
 -- or trigger script timeouts, pausing automatically while in combat.
-function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone)
+function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone, days, cancelled)
     local db = databaseTable()
     if not db or type(prices) ~= "table" then
         if onDone then onDone(0, 0) end
         return
     end
     if not (C_Timer and C_Timer.After) then
-        local imported, skipped = AH.ImportToAuctionator(prices, scannedAt)
+        local imported, skipped = AH.ImportToAuctionator(prices, scannedAt, days)
         if onDone then onDone(imported, skipped) end
         return
     end
@@ -728,10 +708,10 @@ function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone)
     local dbObj = auctionatorDBObject()
     local importDay = dayFromTime(scannedAt)
     local todayDay = dayFromTime(ns.Now())
-    local localAt = currentLocalAt()
     local imported, skipped, cursor = 0, 0, nil
 
     local function runSlice()
+        todayDay = AH.TodayDay()
         local startMs = debugprofilestop and debugprofilestop() or nil
         local done = 0
         while done < IMPORT_BATCH do
@@ -740,7 +720,7 @@ function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone)
             if id == nil then
                 return true
             end
-            local imp, skp = importOneEntry(db, dbObj, id, price, importDay, todayDay, localAt, scannedAt)
+            local imp, skp = importOneEntry(db, dbObj, id, price, importDay, todayDay, days)
             imported = imported + imp
             skipped = skipped + skp
             done = done + 1
@@ -752,7 +732,13 @@ function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone)
     end
 
     local function step()
-        if myGen ~= importGen then
+        if myGen ~= importGen or (cancelled and cancelled()) then
+            if imported > 0 then AH.MarkDirty() end
+            return
+        end
+        if db ~= databaseTable() or (ns.db and ns.db.settings and ns.db.settings.ahImport == false) then
+            AH.MarkDirty()
+            if onDone then onDone(imported, skipped) end
             return
         end
         if InCombatLockdown and InCombatLockdown() then
@@ -777,10 +763,11 @@ function AH.ImportToAuctionatorAsync(prices, scannedAt, onDone)
     step()
 end
 
-local function storeSnapshot(clean, count, scannedAt, by)
+local function storeSnapshot(clean, count, scannedAt, by, days)
     local store = AH.Store(true)
     if store then
         store.prices = clean
+        store.days = days
         store.scannedAt = scannedAt
         store.by = by
         store.count = count
@@ -791,29 +778,53 @@ local function shouldImportToAuctionator()
     return not (ns.db and ns.db.settings and ns.db.settings.ahImport == false)
 end
 
+local function newSnapshot(stamp, days)
+    return {
+        prices = {}, days = {}, count = 0, previous = savedSnapshot(),
+        dates = days, uniformDay = dayFromTime(stamp), today = AH.TodayDay(),
+    }
+end
+
+-- A newer guild scan can contain an older observation for a particular item.
+-- Preserve the latest known day even for users who do not run Auctionator.
+local function addObservation(snapshot, key, price)
+    local id = parseNumericItemID(key)
+    if not id or type(price) ~= "number" or price <= 0 then return end
+    local day = snapshot.uniformDay
+    if snapshot.dates then day = snapshot.dates[key] end
+    if day and (day < 0 or day > snapshot.today or day ~= math.floor(day)) then day = nil end
+    local old = snapshot.previous
+    local oldDay = old and old.days and old.days[id]
+    if oldDay and old.prices[id] and (not day or oldDay > day) then
+        day, price = oldDay, old.prices[id]
+    end
+    if not snapshot.prices[id] then snapshot.count = snapshot.count + 1 end
+    snapshot.prices[id] = math.floor(price + 0.5)
+    snapshot.days[id] = day
+end
+
+-- days[itemID] is the Auctionator day of that price, missing for unknown dates.
+-- Omitting the entire map means a single, uniformly dated scan.
 -- Saves a received guild snapshot into MarketplaceDB and imports newer entries
 -- into Auctionator's database when available.
 -- Returns count, importedToAuctionator.
-function AH.ImportSnapshot(prices, scannedAt, by)
+function AH.ImportSnapshot(prices, scannedAt, by, days)
     if type(prices) ~= "table" then
         return 0, 0
     end
-    local clean, count = {}, 0
+    local stamp = scannedAt or ns.Now()
+    local snapshot = newSnapshot(stamp, days)
     for id, price in pairs(prices) do
-        local numID = parseNumericItemID(id)
-        if numID and type(price) == "number" and price > 0 then
-            clean[numID] = math.floor(price + 0.5)
-            count = count + 1
-        end
+        addObservation(snapshot, id, price)
     end
+    local clean, cleanDays, count = snapshot.prices, snapshot.days, snapshot.count
     if count == 0 then
         return 0, 0
     end
-    local stamp = scannedAt or ns.Now()
-    storeSnapshot(clean, count, stamp, by)
+    storeSnapshot(clean, count, stamp, by, cleanDays)
     local imported = 0
     if shouldImportToAuctionator() then
-        imported = AH.ImportToAuctionator(clean, stamp)
+        imported = AH.ImportToAuctionator(clean, stamp, cleanDays)
     end
     AH.MarkDirty()
     return count, imported
@@ -821,36 +832,38 @@ end
 
 -- Time-sliced variant of AH.ImportSnapshot for incoming guild transfers.
 -- Calls onDone(count, importedToAuctionator) once both storage and import finish.
-function AH.ImportSnapshotAsync(prices, scannedAt, by, onDone)
+function AH.ImportSnapshotAsync(prices, scannedAt, by, onDone, days, cancelled)
     if type(prices) ~= "table" then
         if onDone then onDone(0, 0) end
         return
     end
     if not (C_Timer and C_Timer.After) then
-        local count, imported = AH.ImportSnapshot(prices, scannedAt, by)
+        local count, imported = AH.ImportSnapshot(prices, scannedAt, by, days)
         if onDone then onDone(count, imported) end
         return
     end
     local stamp = scannedAt or ns.Now()
-    local clean, count, cursor = {}, 0, nil
+    local snapshot, cursor = newSnapshot(stamp, days), nil
 
     local function finishClean()
+        local clean, cleanDays, count = snapshot.prices, snapshot.days, snapshot.count
         if count == 0 then
             if onDone then onDone(0, 0) end
             return
         end
-        storeSnapshot(clean, count, stamp, by)
+        storeSnapshot(clean, count, stamp, by, cleanDays)
         AH.MarkDirty()
         if shouldImportToAuctionator() then
             AH.ImportToAuctionatorAsync(clean, stamp, function(imported)
                 if onDone then onDone(count, imported) end
-            end)
+            end, cleanDays, cancelled)
         elseif onDone then
             onDone(count, 0)
         end
     end
 
     local function sanitizeStep()
+        if cancelled and cancelled() then return end
         if InCombatLockdown and InCombatLockdown() then
             C_Timer.After(COMBAT_RETRY_WAIT, sanitizeStep)
             return
@@ -864,11 +877,7 @@ function AH.ImportSnapshotAsync(prices, scannedAt, by, onDone)
                 finishClean()
                 return
             end
-            local numID = parseNumericItemID(id)
-            if numID and type(price) == "number" and price > 0 then
-                clean[numID] = math.floor(price + 0.5)
-                count = count + 1
-            end
+            addObservation(snapshot, id, price)
             done = done + 1
             if startMs and done % 40 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
                 break
@@ -894,15 +903,17 @@ function AH.RecordLocalScan(at, by)
 end
 
 local function finalizeBestSnapshot(db, store, saved, localDB, prices, ages, count, today, version, realm)
-    local localAt = (localDB and localDB.count > 0) and localDB.scannedAt or 0
+    local localAt = currentLocalAt()
     local savedAt = saved and (saved.scannedAt or 0) or 0
-    local preferGuild = savedAt > localAt and saved ~= nil
-    local bestAt = preferGuild and savedAt or localAt
-    local bestBy = preferGuild and saved.by or (store and store.localBy)
+    local preferGuild = saved and saved.days and savedAt > localAt
+    local bestAt = AH.KnownStamp()
+    local bestBy = store and store.localBy
+    if preferGuild then bestBy = saved.by end
     local source = count == 0 and "none" or (preferGuild and "guild" or "local")
     local snap = {
         prices = prices,
         ages = ages,
+        today = today,
         scannedAt = bestAt,
         by = bestBy,
         source = source,
@@ -926,16 +937,21 @@ local function finalizeBestSnapshot(db, store, saved, localDB, prices, ages, cou
     return snap
 end
 
-local function mergeBestContext(localDB, saved, today)
-    local localAt = (localDB and localDB.count > 0) and localDB.scannedAt or 0
-    local savedAt = saved and (saved.scannedAt or 0) or 0
-    local savedDay = savedAt > 0 and dayFromTime(savedAt) or nil
-    local savedAge = savedDay and math.max(0, today - savedDay) or nil
-    return localAt, savedAt, savedDay, savedAge
+-- Older saved snapshots have no per-item dates. Keep them available as a
+-- fallback, without assigning their aggregate scan time to individual items.
+local function mergeSavedEntry(prices, ages, saved, id, price, today)
+    local day = saved.days and saved.days[id]
+    local age = day and math.max(0, today - day)
+    local isNew = prices[id] == nil
+    if not isNew and (not age or (ages[id] and ages[id] <= age)) then
+        return 0
+    end
+    prices[id] = price
+    ages[id] = age
+    return isNew and 1 or 0
 end
 
 local function mergeBestFromLocal(localDB, saved, today, db, store, version, realm)
-    local localAt, savedAt, savedDay, savedAge = mergeBestContext(localDB, saved, today)
     local prices, ages, count = {}, {}, 0
     if localDB then
         for id, price in pairs(localDB.prices) do
@@ -947,16 +963,7 @@ local function mergeBestFromLocal(localDB, saved, today, db, store, version, rea
     end
     if saved then
         for id, price in pairs(saved.prices) do
-            local existingDay = localDB and localDB.days[id]
-            local isNew = prices[id] == nil
-            local useSaved = isNew or (savedAt > localAt and (not existingDay or not savedDay or existingDay <= savedDay))
-            if useSaved then
-                prices[id] = price
-                ages[id] = savedAge
-                if isNew then
-                    count = count + 1
-                end
-            end
+            count = count + mergeSavedEntry(prices, ages, saved, id, price, today)
         end
     end
     return finalizeBestSnapshot(db, store, saved, localDB, prices, ages, count, today, version, realm)
@@ -978,23 +985,10 @@ function AH.BestSnapshot()
     return mergeBestFromLocal(localDB, saved, today, db, store, snapshotVersion, AH.RealmKey())
 end
 
-local function mergeSavedEntry(prices, ages, localDB, id, price, savedAt, localAt, savedDay, savedAge)
-    local existingDay = localDB and localDB.days[id]
-    local isNew = prices[id] == nil
-    local useSaved = isNew or (savedAt > localAt and (not existingDay or not savedDay or existingDay <= savedDay))
-    if not useSaved then
-        return 0
-    end
-    prices[id] = price
-    ages[id] = savedAge
-    return isNew and 1 or 0
-end
-
 local function mergeBestAsync(localDB, db, version, realm, job, callback)
     local saved = savedSnapshot()
     local today = dayFromTime(ns.Now())
     local store = AH.Store(false)
-    local localAt, savedAt, savedDay, savedAge = mergeBestContext(localDB, saved, today)
     local prices, ages, count = {}, {}, 0
     local phase = localDB and "local" or (saved and "saved" or "done")
     local cursor = nil
@@ -1020,7 +1014,7 @@ local function mergeBestAsync(localDB, db, version, realm, job, callback)
                 phase = "done"
                 return false
             end
-            count = count + mergeSavedEntry(prices, ages, localDB, id, price, savedAt, localAt, savedDay, savedAge)
+            count = count + mergeSavedEntry(prices, ages, saved, id, price, today)
             return false
         end
         return true
@@ -1110,7 +1104,7 @@ end
 local scanCallback
 local hookedDB, hookedAPI, hookedBus
 local processCount, setPriceCount, dbUpdateFired = 0, 0, false
-local burstGen = 0
+local burstScheduled, burstDeadline = false, nil
 
 local function countEntries(tbl, limit)
     local n = 0
@@ -1131,17 +1125,15 @@ local function isImportNoise()
 end
 
 local function finishScanBurst(forceFull)
-    burstGen = burstGen + 1
+    burstDeadline = nil
     local n = math.max(processCount, setPriceCount)
     local hadUpdate = dbUpdateFired
     processCount, setPriceCount, dbUpdateFired = 0, 0, false
     if not forceFull and n == 0 and not hadUpdate then
         return
     end
-    local store = AH.Store(false)
-    local hadLocal = store and (store.localScannedAt or 0) > 0
-    local uncountedFull = hadUpdate and n == 0 and hookedDB == nil
-    local isFull = forceFull or n >= FULL_SCAN_MIN_ITEMS or uncountedFull or (not hadLocal and (n > 0 or hadUpdate))
+    -- Searches and shopping lists can also update many prices at once.
+    local isFull = forceFull
     if isFull then
         local me = (ns.char and (ns.char.rosterName or ns.char.name)) or (UnitName and UnitName("player"))
         AH.RecordLocalScan(ns.Now(), me)
@@ -1153,17 +1145,30 @@ local function finishScanBurst(forceFull)
     end
 end
 
+-- A full scan can issue tens of thousands of SetPrice callbacks in one frame.
+local function checkScanBurst()
+    if burstDeadline and GetTime then
+        local remaining = burstDeadline - GetTime()
+        if remaining > 0 then
+            C_Timer.After(remaining, checkScanBurst)
+            return
+        end
+    end
+    burstScheduled = false
+    finishScanBurst(false)
+end
+
 local function scheduleScanBurst()
-    burstGen = burstGen + 1
-    local gen = burstGen
-    if C_Timer and C_Timer.After then
-        C_Timer.After(SCAN_DEBOUNCE, function()
-            if gen == burstGen then
-                finishScanBurst(false)
-            end
-        end)
-    else
+    if not (C_Timer and C_Timer.After) then
         finishScanBurst(false)
+        return
+    end
+    if GetTime then
+        burstDeadline = GetTime() + SCAN_DEBOUNCE
+    end
+    if not burstScheduled then
+        burstScheduled = true
+        C_Timer.After(SCAN_DEBOUNCE, checkScanBurst)
     end
 end
 
@@ -1271,32 +1276,18 @@ local function savedPriceFor(itemID)
     if not saved then
         return nil, 0
     end
-    return saved.prices[itemID], saved.scannedAt or 0
+    return saved.prices[itemID], saved.days and saved.days[itemID]
 end
 
-local function localScanStamp()
-    local store = AH.Store(false)
-    return (store and store.localScannedAt) or 0
-end
-
-local function useGuildPrice(itemID, localPrice, guildPrice, guildAt)
-    if not guildPrice then
-        return false
-    end
-    if not localPrice then
-        return true
-    end
-    if guildAt <= localScanStamp() then
-        return false
-    end
+local function useGuildPrice(itemID, localPrice, guildPrice, guildDay)
+    if not guildPrice then return false end
+    if not localPrice then return true end
+    if not guildDay then return false end
     local localAge = call("GetAuctionAgeByItemID", itemID)
-    if localAge and guildAt > 0 then
-        local guildAge = math.max(0, dayFromTime(ns.Now()) - dayFromTime(guildAt))
-        if localAge < guildAge then
-            return false
-        end
+    if localAge then
+        return guildDay > AH.TodayDay() - localAge
     end
-    return true
+    return guildDay > dayFromTime(currentLocalAt())
 end
 
 -- Last auction house price in copper (ignoring vendor prices, so crafted
@@ -1307,8 +1298,8 @@ function AH.AuctionPrice(itemID)
         return nil
     end
     local localPrice = call("GetAuctionPriceByItemID", itemID)
-    local guildPrice, guildAt = savedPriceFor(itemID)
-    if useGuildPrice(itemID, localPrice, guildPrice, guildAt) then
+    local guildPrice, guildDay = savedPriceFor(itemID)
+    if useGuildPrice(itemID, localPrice, guildPrice, guildDay) then
         return guildPrice
     end
     return localPrice
@@ -1376,9 +1367,9 @@ function AH.Age(itemID)
         return nil
     end
     local localAge = call("GetAuctionAgeByItemID", itemID)
-    local guildPrice, guildAt = savedPriceFor(itemID)
-    if guildPrice and guildAt > 0 and (not localAge or useGuildPrice(itemID, true, guildPrice, guildAt)) then
-        return math.max(0, dayFromTime(ns.Now()) - dayFromTime(guildAt))
+    local guildPrice, guildDay = savedPriceFor(itemID)
+    if guildPrice and guildDay and (not localAge or useGuildPrice(itemID, true, guildPrice, guildDay)) then
+        return math.max(0, AH.TodayDay() - guildDay)
     end
     return localAge
 end
@@ -1455,94 +1446,4 @@ function AH.Money(copper)
         copper = math.floor(copper / 100 + 0.5) * 100
     end
     return ns.Coins(copper)
-end
-
--- Browser model & formatting ------------------------------------------------
-
--- Human-readable time since a scan timestamp.
-function AH.FormatScanAge(scannedAt, nowTime)
-    if not scannedAt or scannedAt <= 0 then
-        return "never"
-    end
-    local delta = math.max(0, (nowTime or ns.Now()) - scannedAt)
-    if delta < 60 then
-        return "just now"
-    elseif delta < 3600 then
-        return math.floor(delta / 60) .. "m ago"
-    elseif delta < DAY_SECONDS then
-        return math.floor(delta / 3600) .. "h ago"
-    end
-    return math.floor(delta / DAY_SECONDS) .. "d ago"
-end
-
-function AH.FormatItemAge(days)
-    if not days then
-        return ""
-    end
-    if days <= 0 then
-        return "Today"
-    end
-    return days .. "d ago"
-end
-
-local function lowerName(entry)
-    if entry.nameLower ~= nil then
-        return entry.nameLower
-    end
-    return entry.name and entry.name:lower() or ""
-end
-
-local function matchesQuery(entry, needle, checkID)
-    if needle == "" then
-        return true
-    end
-    local lowered = lowerName(entry)
-    if lowered ~= "" and lowered:find(needle, 1, true) then
-        return true
-    end
-    return checkID and tostring(entry.id):find(needle, 1, true) ~= nil or false
-end
-
--- Filters and sorts AH browser entries, pinning favorited items to the top.
---   entries = { { id, price, age, classID, name, nameLower, craftable }, ... }
---   opts    = { query, classID, craftableOnly, sort, favorites = { [itemID] = true } }
-function AH.FilterItems(entries, opts)
-    opts = opts or {}
-    local needle = (opts.query or ""):match("^%s*(.-)%s*$"):lower()
-    local checkID = needle ~= "" and needle:find("%d") ~= nil
-    local wantClass = opts.classID
-    local craftOnly = opts.craftableOnly == true
-    local favorites = opts.favorites
-    local out = {}
-    for _, e in ipairs(entries or {}) do
-        local classOk = wantClass == nil or wantClass == "all" or e.classID == wantClass
-        local craftOk = not craftOnly or e.craftable == true
-        if classOk and craftOk and matchesQuery(e, needle, checkID) then
-            out[#out + 1] = e
-        end
-    end
-    local sortMode = opts.sort or "price_desc"
-    table.sort(out, function(a, b)
-        if favorites then
-            local fa = favorites[a.id] == true
-            local fb = favorites[b.id] == true
-            if fa ~= fb then
-                return fa
-            end
-        end
-        if sortMode == "price_asc" then
-            if a.price ~= b.price then return a.price < b.price end
-        elseif sortMode == "name" then
-            local na, nb = lowerName(a), lowerName(b)
-            if na ~= nb then return na < nb end
-        elseif sortMode == "age" then
-            local aa, ab = a.age or 9999, b.age or 9999
-            if aa ~= ab then return aa < ab end
-            if a.price ~= b.price then return a.price > b.price end
-        else
-            if a.price ~= b.price then return a.price > b.price end
-        end
-        return a.id < b.id
-    end)
-    return out
 end

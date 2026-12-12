@@ -140,20 +140,6 @@ end
 
 local professionTexture = W.ProfessionTexture
 
--- The classic crafting professions, named the way the client names them.
--- (GetAllProfessionTradeSkillLines on Forever returns several skill lines per
--- profession plus gathering ones, so it isn't used for the tabs.)
-local function gameProfessions()
-    local T = C_TradeSkillUI
-    local list = {}
-    for _, p in ipairs(Data.KNOWN_PROFESSIONS) do
-        local info = T and T.GetProfessionInfoBySkillLineID and T.GetProfessionInfoBySkillLineID(p.id)
-        local name = info and info.professionName
-        list[#list + 1] = { id = p.id, name = (name and name ~= "") and name or p.name }
-    end
-    return list
-end
-
 -- A class's round icon, hidden when the class isn't known.
 local function setClassIcon(tex, class)
     local coords = class and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[class]
@@ -171,73 +157,12 @@ local function classColor(class)
     return c and { c.r, c.g, c.b, 1 } or Theme.text
 end
 
-local function rosterLastOnline(index)
-    if not GetGuildRosterLastOnline then
-        return nil
-    end
-    local years, months, days, hours = GetGuildRosterLastOnline(index)
-    if not years then
-        return nil
-    end
-    return (((years * 365 + months * 30 + days) * 24) + hours) * 3600
-end
-
--- Roster by short name: { online, class, lastOnline (seconds ago) }.
-local function readRoster()
-    local roster, size = {}, 0
-    if not IsInGuild() or not GetNumGuildMembers then
-        return roster, 0
-    end
-    local myGuid = UnitGUID and UnitGUID("player")
-    for i = 1, GetNumGuildMembers() do
-        local name, _, _, _, _, _, _, _, isOnline, _, classFile, _, _, _, _, _, guid = GetGuildRosterInfo(i)
-        if name then
-            size = size + 1
-            local short = Data.ShortName(name)
-            if myGuid and guid and guid == myGuid and ns.char and not ns.char.rosterName then
-                ns.char.rosterName = short
-            end
-            local ago = not isOnline and rosterLastOnline(i) or nil
-            roster[short] = { online = isOnline, class = classFile, lastOnline = ago }
-        end
-    end
-    return roster, size
-end
-
-local function gather()
-    local guild = IsInGuild() and GetGuildInfo("player") or nil
-    local own = {}
-    for k, c in pairs(ns.db.chars) do
-        if c == ns.char or (guild and c.guild == guild) then
-            local full = c.fullName or c.rosterName
-            own[#own + 1] = { key = not full and k or nil, name = full or c.name, class = c.class, professions = c.professions, current = c == ns.char, partial = not full }
-        end
-    end
-    local roster, size = readRoster()
-    local guildCtx = {
-        guild = guild,
-        own = own,
-        guildData = guild and ns.db.guilds[guild] or {},
-        roster = roster,
-        seen = ns.Sync.seen,
-        trustRoster = ns.Sync.Members() ~= nil,
-    }
-    local crafters = Data.Crafters(guildCtx)
-    model.guildCtx, model.crafters, model.rosterSize = guildCtx, crafters, size
-    local names = {}
-    for _, p in ipairs(gameProfessions()) do
-        names[p.id] = p.name
-    end
-    model.recipes, model.professions = Data.Index(crafters, ns.RecipeDB, names)
-    model.builtAt = GetTime and GetTime() or time()
-end
-
 -- The browser's data for other parts of the addon (pattern tooltips),
 -- rebuilt when older than 10 seconds.
 function Window.Model()
     local now = GetTime and GetTime() or time()
     if not model.builtAt or now - model.builtAt > 10 then
-        gather()
+        ns.BrowserData.Gather(model)
     end
     return model
 end
@@ -301,42 +226,6 @@ local function whisper(name, link)
         insert()
     end
 end
-
--- Where a recipe is learned: game lookups for Data.Sources.
-local MERCHANTS_FAVOR = 3402
-local STANDINGS = { "Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored", "Revered", "Exalted" }
-local sourceLookup = {
-    zone = function(area)
-        return C_Map and C_Map.GetAreaInfo and C_Map.GetAreaInfo(area)
-    end,
-    quest = function(id)
-        local title = C_QuestLog and C_QuestLog.GetTitleForQuestID and C_QuestLog.GetTitleForQuestID(id)
-        if not title and C_QuestLog and C_QuestLog.RequestLoadQuestByID then
-            C_QuestLog.RequestLoadQuestByID(id)
-        end
-        return title
-    end,
-    factionName = function(id)
-        if C_Reputation and C_Reputation.GetFactionDataByID then
-            local data = C_Reputation.GetFactionDataByID(id)
-            if data and data.name then
-                return data.name
-            end
-        end
-        return GetFactionInfoByID and (GetFactionInfoByID(id))
-    end,
-    standing = function(n)
-        return _G["FACTION_STANDING_LABEL" .. n] or STANDINGS[n] or ("Standing " .. n)
-    end,
-    money = function(copper)
-        return ns.Coins(copper)
-    end,
-    favor = function(n)
-        local info = C_CurrencyInfo and C_CurrencyInfo.GetCurrencyInfo and C_CurrencyInfo.GetCurrencyInfo(MERCHANTS_FAVOR)
-        local icon = info and info.iconFileID and ("|T" .. info.iconFileID .. ":12:12|t ") or ""
-        return n .. " " .. icon .. (info and info.name or "Merchant's Favor")
-    end,
-}
 
 -- Favourites ---------------------------------------------------------------
 
@@ -1085,7 +974,7 @@ end
 -- Drawing ---------------------------------------------------------------------
 
 local function drawTabs()
-    local list, byId = Data.Tabs(gameProfessions(), model.professions)
+    local list, byId = Data.Tabs(ns.BrowserData.Professions(), model.professions)
     model.tabs = byId
     local entries = { { prof = "all", label = "All professions", texture = ns.STALL_ICON } }
     for _, p in ipairs(list) do
@@ -1396,7 +1285,7 @@ local function drawSource(recipe)
         return
     end
     local lines = {}
-    for _, l in ipairs(Data.Sources(entry, UnitFactionGroup and UnitFactionGroup("player"), sourceLookup)) do
+    for _, l in ipairs(Data.Sources(entry, UnitFactionGroup and UnitFactionGroup("player"), ns.BrowserData.SourceLookup)) do
         if l.label == "Faction" and FACTION_ICONS[l.text] then
             lines[#lines + 1] = FACTION_ICONS[l.text] .. " " .. l.text
         else
@@ -1600,7 +1489,7 @@ function Window.Refresh()
     if not frame or not frame:IsShown() then
         return
     end
-    gather()
+    ns.BrowserData.Gather(model)
     drawTabs()
     local isAH = state.view == "ah"
     local isGuild = state.view == "guild"
@@ -1660,14 +1549,11 @@ end
 
 local redrawQueued = false
 function Window.ItemDataArrived(itemID, success)
-    if not frame or not frame:IsShown() then
-        return
-    end
-    if state.view == "ah" then
+    local visible = frame and frame:IsShown()
+    if itemID or (visible and state.view == "ah") then
         ns.AuctionTab.OnItemLoaded(itemID, success)
-        return
     end
-    if state.view == "guild" then
+    if not visible or state.view ~= "professions" then
         return
     end
     if redrawQueued then

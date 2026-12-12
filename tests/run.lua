@@ -3,7 +3,7 @@
 date, time = os.date, os.time
 
 local ns = {}
-for _, file in ipairs({ "Init", "Scanner", "Sync", "Data", "Auctionator", "AuctionSync" }) do
+for _, file in ipairs({ "Init", "Scanner", "RecipeCodec", "Sync", "Data", "Catalog", "Auctionator", "AuctionBrowser", "AuctionCodec", "AuctionSync" }) do
     assert(loadfile(file .. ".lua"))("Marketplace", ns)
 end
 
@@ -190,6 +190,25 @@ test("Scanner.DropUnlearned forgets professions only when the client agrees", fu
     -- Dropping the last crafting profession in favour of a known gathering profession.
     assert(ns.Scanner.DropUnlearned(char, { [182] = true }), "switched to Herbalism")
     eq(char.professions[164], nil, "Blacksmithing dropped")
+end)
+
+test("Scanner requires a complete spellbook before dropping professions", function()
+    local oldProfs, oldInfo = GetProfessions, GetProfessionInfo
+    GetProfessions = function() return 1, 2 end
+    GetProfessionInfo = function(index)
+        if index == 1 then return "Cooking", 0, 40, 75, 0, 0, 185 end
+    end
+    local partial = ns.Scanner.ProfessionInfos()
+    GetProfessions = function() return nil, nil end
+    local empty = ns.Scanner.ProfessionInfos()
+    GetProfessions, GetProfessionInfo = oldProfs, oldInfo
+    eq(partial, nil, "unresolved skill line invalidates the snapshot")
+    local char = { professions = { [164] = {} } }
+    assert(not ns.Scanner.DropUnlearned(char, partial, true))
+    assert(not ns.Scanner.DropUnlearned(char, empty))
+    assert(char.professions[164], "transient empty result keeps the profession")
+    assert(ns.Scanner.DropUnlearned(char, empty, true))
+    eq(next(char.professions), nil, "confirmed removal of the final profession")
 end)
 
 test("Scanner.SyncSkills updates levels without scanning recipes", function()
@@ -913,7 +932,7 @@ test("AuctionSync encodes and decodes a multi-chunk full scan faithfully", funct
     end
 
     local v, stamp, n, h, who = lines[1]:match("^S:(%d+):(%d+):(%d+):(%x+):(.*)$")
-    eq(v, "1"); eq(tonumber(stamp), 1795251763); eq(tonumber(n), 400); eq(h, hash); eq(who, "Alice")
+    eq(v, "2"); eq(tonumber(stamp), 1795251763); eq(tonumber(n), 400); eq(h, hash); eq(who, "Alice")
 
     local dec = ns.AuctionSync.NewDecoder(tonumber(stamp), tonumber(n), h, who)
     for i = 2, #lines - 1 do
@@ -1057,6 +1076,18 @@ test("AH.HookScans attaches late, tracks ProcessScan/SetPrice/ScanComplete/Regis
     }
     eq(ns.AH.HookScans(), true, "late retry attaches hooks cleanly")
 
+    -- A first update and even a large burst of individual writes are not
+    -- evidence that a full scan completed.
+    dbObj:SetPrice("1", 250)
+    flushTimers()
+    eq(calls[1].full, false, "first SetPrice is partial")
+    for i = 1, 50000 do dbObj:SetPrice("2", i) end
+    eq(#pending, 1, "one timer per burst")
+    flushTimers()
+    eq(calls[2].full, false, "large SetPrice burst remains partial")
+    eq(ns.AH.Store(false), nil, "partial updates cannot advance the scan stamp")
+    calls = {}
+
     -- ProcessScan followed by ScanComplete records timestamp once and cancels stale debounce timer.
     local scanBatch = {}
     for i = 1, 25 do scanBatch[tostring(i)] = { { price = 100 } } end
@@ -1140,7 +1171,7 @@ test("AH caches ReadDatabase/BestSnapshot, slices async reads/imports, and track
     eq(snapA.count, 1500)
     eq(snapB.count, 1500)
     eq(ns.AH.HasCachedSnapshot(), true)
-    eq(ns.AH.KnownStamp(), day0 + (todayDay - 1) * 86400, "KnownStamp reflects cached DB day floor")
+    eq(ns.AH.KnownStamp(), 0, "an item history date alone cannot establish full scan completion")
     assert(ns.AH.BestSnapshot() == snapA, "subsequent BestSnapshot returns cached table")
 
     -- MarkDirty invalidates cache; deleting the active cursor key mid-read restarts cleanly.
@@ -1199,10 +1230,11 @@ test("AuctionSync guards combat, skips sync DB reads in CHAT_MSG_ADDON, and supp
     ns.AH.MarkDirty()
     ns.AuctionSync.Reset()
 
+    ns.AH.RecordLocalScan(time(), "Me")
     -- In combat: Q and passive S do nothing and never read Auctionator DB.
     _G.InCombatLockdown = function() return true end
-    ns.AuctionSync.OnMessage("MktAH", "Q:1:100", "GUILD", "Eve-CombatRealm")
-    ns.AuctionSync.OnMessage("MktAH", "S:1:" .. (time() + 100) .. ":1:deadbeef:Dan", "GUILD", "Dan-CombatRealm")
+    ns.AuctionSync.OnMessage("MktAH", "Q:2:100", "GUILD", "Eve-CombatRealm")
+    ns.AuctionSync.OnMessage("MktAH", "S:2:" .. (time() + 100) .. ":1:deadbeef:Dan", "GUILD", "Dan-CombatRealm")
     eq(#queue, 0, "combat Q and passive S queue no background work")
     eq(#sent, 0, "combat Q sends no offer")
     eq(ns.AH.HasCachedSnapshot(), false, "combat Q/S never read Auctionator DB")
@@ -1210,10 +1242,10 @@ test("AuctionSync guards combat, skips sync DB reads in CHAT_MSG_ADDON, and supp
     -- Out of combat: Q defers DB work off CHAT_MSG_ADDON, and a newer rival O aborts our offer.
     _G.InCombatLockdown = function() return false end
     ns.db.settings.ahAutoSync = false -- isolate rival offer suppression from passive auto-pull
-    ns.AuctionSync.OnMessage("MktAH", "Q:1:100", "GUILD", "Eve-CombatRealm")
+    ns.AuctionSync.OnMessage("MktAH", "Q:2:100", "GUILD", "Eve-CombatRealm")
     eq(ns.AH.HasCachedSnapshot(), false, "Q does not read DB synchronously inside CHAT_MSG_ADDON")
-    eq(#queue, 1, "Q deferred snapshot read onto timer")
-    ns.AuctionSync.OnMessage("MktAH", "O:1:" .. (time() + 500) .. ":10:abcdef01", "GUILD", "Rival-CombatRealm")
+    eq(#queue, 2, "Q defers snapshot read and schedules a slow-response notice")
+    ns.AuctionSync.OnMessage("MktAH", "O:2:" .. (time() + 500) .. ":10:abcdef01", "GUILD", "Rival-CombatRealm")
     while #queue > 0 do
         table.remove(queue, 1)()
     end
@@ -1488,6 +1520,8 @@ test("Data.MailSuggestions matches tradeable bag patterns to guildmates and excl
     eq(collapsedRows[1].collapsed, true)
     eq(collapsedRows[2].header, true, "collapsed recipe hides its recipient rows")
 end)
+
+assert(loadfile("tests/auction_sync.lua"))(test, eq)
 
 print(passed .. " passed, " .. failed .. " failed")
 if failed > 0 then

@@ -9,6 +9,12 @@ Find who can craft it. A profession browser for WoW Forever.
 
 Slash command: `/marketplace` (or `/mkt`).
 
+## Guild price sync
+
+Both players need a version of Marketplace that supports auction protocol 2. Recipe sharing still works with older clients. After updating, complete an Auctionator scan to make a new snapshot available to your guild.
+
+Each shared price carries the day Auctionator observed it. Local prices win ties on the same day. Older saved prices with no date remain available as a fallback in Marketplace and are skipped during Auctionator import. Disabling **Guild Price Sync** stops pending work. Prices already written remain in place.
+
 ## Status
 
 Released on [CurseForge](https://www.curseforge.com/projects/1823257) (project 1823257). Reports welcome in the issues.

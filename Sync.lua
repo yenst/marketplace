@@ -29,339 +29,12 @@ local _, ns = ...
 -- Only recipe and category IDs travel, recipe IDs as sorted deltas packed
 -- 5 bits per character. Every client looks up names, icons and reagents
 -- from the IDs. Category names are sent once per profession.
-local Sync = {}
-ns.Sync = Sync
-
-Sync.PREFIX = "Marketplace"
-Sync.VERSION = "2"
-Sync.BUCKETS = 16
-local MAX_LINE = 250
+local Sync = ns.Sync
+local sortedKeys = Sync.SortedKeys
 local DAY = 86400
-
--- Codec ---------------------------------------------------------------------
-
-local function sortedKeys(t)
-    local keys = {}
-    for k in pairs(t or {}) do
-        keys[#keys + 1] = k
-    end
-    table.sort(keys)
-    return keys
-end
-
--- Names travel inside ':'/';'/'='/',' separated lines.
-local function clean(text)
-    return (tostring(text or ""):gsub("[:;=,]", " "))
-end
-
-local strByte = string.byte
-
-Sync.DJB2_INIT = 5381
-
--- Advances a running djb2 hash over text; start with Sync.DJB2_INIT.
-function Sync.Djb2Step(h, text)
-    for i = 1, #text do
-        h = (h * 33 + strByte(text, i)) % 4294967296
-    end
-    return h
-end
-
--- 8 hex digit fingerprint of a string.
-function Sync.Djb2(text)
-    return string.format("%08x", Sync.Djb2Step(Sync.DJB2_INIT, text))
-end
-
--- Fingerprint of what's shared: professions, max skill, recipe and category
--- IDs. The current skill is left out, so levelling alone doesn't resend a
--- copy; it travels along with the next real change.
-function Sync.Hash(professions)
-    local parts = {}
-    for _, id in ipairs(sortedKeys(professions)) do
-        local p = professions[id]
-        parts[#parts + 1] = id .. "/" .. (p.maxSkill or 0)
-        for _, recipe in ipairs(sortedKeys(p.recipes)) do
-            parts[#parts + 1] = tostring(recipe)
-        end
-        parts[#parts + 1] = "c"
-        for _, cat in ipairs(sortedKeys(p.categories)) do
-            parts[#parts + 1] = tostring(cat)
-        end
-    end
-    return Sync.Djb2(table.concat(parts, ","))
-end
-
--- Whether copy a (hash, stamp) beats copy b: newer stamp, ties by hash so
--- every client picks the same one.
-function Sync.Newer(a, b)
-    if a.stamp ~= b.stamp then
-        return a.stamp > b.stamp
-    end
-    return a.hash > b.hash
-end
-
--- Only professions with something to craft are shared (not Fishing etc.).
-function Sync.Shareable(professions)
-    local out = {}
-    for id, p in pairs(professions or {}) do
-        if next(p.recipes or {}) then
-            out[id] = p
-        end
-    end
-    return out
-end
-
--- Latest scan time in a set of professions: the stamp of copies saved
--- before stamps were sent.
-function Sync.Stamp(professions)
-    local stamp = 0
-    for _, p in pairs(professions or {}) do
-        stamp = math.max(stamp, p.scannedAt or 0)
-    end
-    return stamp
-end
-
--- Appends "<head><item><sep><item>…" lines, each at most MAX_LINE bytes.
-function Sync.Chunk(lines, head, items, sep)
-    local line, count = head, 0
-    for _, item in ipairs(items) do
-        if count > 0 and #line + #sep + #item > MAX_LINE then
-            lines[#lines + 1] = line
-            line, count = head, 0
-        end
-        line = line .. (count > 0 and sep or "") .. item
-        count = count + 1
-    end
-    if count > 0 then
-        lines[#lines + 1] = line
-    end
-end
-
--- Numbers as 5 bits per character, low bits first; characters 32-63 of the
--- alphabet mean "more follows".
-local ALPHA = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
-local DIGIT = {}
-for i = 1, #ALPHA do
-    DIGIT[ALPHA:sub(i, i)] = i - 1
-end
-
-function Sync.PackInt(n)
-    local out = {}
-    repeat
-        local d = n % 32
-        n = (n - d) / 32
-        local v = d + (n > 0 and 32 or 0)
-        out[#out + 1] = ALPHA:sub(v + 1, v + 1)
-    until n == 0
-    return table.concat(out)
-end
-
--- Returns the number at pos and the position after it, or nil.
-function Sync.UnpackInt(text, pos)
-    local n, mul = 0, 1
-    while true do
-        local v = DIGIT[text:sub(pos, pos)]
-        if not v then
-            return nil
-        end
-        pos = pos + 1
-        n = n + (v % 32) * mul
-        if v < 32 then
-            return n, pos
-        end
-        mul = mul * 32
-    end
-end
-
-local GROUP = 16 -- recipes per packed group: small, so lines fill up
-
--- One profession's recipes as packed groups: category, count, ID deltas.
-local function packRecipes(recipes)
-    local byCat = {}
-    for id, cat in pairs(recipes) do
-        byCat[cat] = byCat[cat] or {}
-        table.insert(byCat[cat], id)
-    end
-    local groups = {}
-    for _, cat in ipairs(sortedKeys(byCat)) do
-        local ids = byCat[cat]
-        table.sort(ids)
-        for first = 1, #ids, GROUP do
-            local last = math.min(first + GROUP - 1, #ids)
-            local out, prev = { Sync.PackInt(cat), Sync.PackInt(last - first + 1) }, 0
-            for i = first, last do
-                out[#out + 1] = Sync.PackInt(ids[i] - prev)
-                prev = ids[i]
-            end
-            groups[#groups + 1] = table.concat(out)
-        end
-    end
-    return groups
-end
-
-local function unpackRecipes(text, into)
-    local pos = 1
-    while pos <= #text do
-        local cat, count
-        cat, pos = Sync.UnpackInt(text, pos)
-        if not cat then return end
-        count, pos = Sync.UnpackInt(text, pos)
-        if not count then return end
-        local prev = 0
-        for _ = 1, count do
-            local delta
-            delta, pos = Sync.UnpackInt(text, pos)
-            if not delta then return end
-            prev = prev + delta
-            into[prev] = cat
-        end
-    end
-end
-
--- owner: set when relaying someone else's recipes.
-function Sync.Encode(professions, owner, stamp)
-    local hash = Sync.Hash(professions)
-    stamp = stamp or Sync.Stamp(professions)
-    local lines = { string.format("B:%s:%s:%d:%s", Sync.VERSION, hash, stamp, owner or "") }
-    for _, id in ipairs(sortedKeys(professions)) do
-        local p = professions[id]
-        lines[#lines + 1] = string.format("P:%d:%d:%d:%s", id, p.skill or 0, p.maxSkill or 0, clean(p.name):sub(1, 60))
-        local cats = {}
-        for _, cat in ipairs(sortedKeys(p.categories)) do
-            local c = p.categories[cat]
-            cats[#cats + 1] = cat .. "=" .. (c.parent or 0) .. "=" .. clean(c.name):sub(1, 60)
-        end
-        Sync.Chunk(lines, "C:" .. id .. ":", cats, ";")
-        Sync.Chunk(lines, "I:" .. id .. ":", packRecipes(p.recipes or {}), "")
-    end
-    lines[#lines + 1] = "E:" .. hash
-    return lines, hash
-end
-
--- Parses a copy's first line: hash, stamp, owner (nil: the sender's own).
-function Sync.ParseBegin(line)
-    local version, hash, stamp, owner = line:match("^B:(%d+):(%x+):(%d+):(.*)$")
-    if version ~= Sync.VERSION then
-        return nil
-    end
-    return hash, tonumber(stamp), owner ~= "" and owner or nil
-end
-
-local function decodeProfession(pending, rest)
-    local id, skill, maxSkill, name = rest:match("^(%d+):(%d+):(%d+):(.*)$")
-    if not id then
-        return
-    end
-    pending.professions[tonumber(id)] = {
-        id = tonumber(id), name = name, skill = tonumber(skill), maxSkill = tonumber(maxSkill),
-        scannedAt = pending.stamp, recipes = {}, categories = {},
-    }
-end
-
-local function decodeProfessionChunk(pending, kind, rest)
-    local id, list = rest:match("^(%d+):(.*)$")
-    local p = id and pending.professions[tonumber(id)]
-    if not p then
-        return
-    end
-    if kind == "C" then
-        for cat, parent, name in list:gmatch("(%d+)=(%d+)=([^;]*)") do
-            p.categories[tonumber(cat)] = { name = name, parent = tonumber(parent) }
-        end
-    else
-        unpackRecipes(list, p.recipes)
-    end
-end
-
--- Collects one sender's B…E lines. Feed returns (professions, hash, owner,
--- stamp) once a complete, matching copy has arrived (owner only for a
--- relayed copy); nil otherwise.
-function Sync.NewDecoder()
-    local pending
-    local decoder = {}
-    function decoder.Feed(line)
-        local kind, rest = line:match("^(%u):(.*)$")
-        if kind == "B" then
-            local hash, stamp, owner = Sync.ParseBegin(line)
-            pending = hash and { hash = hash, stamp = stamp, owner = owner, professions = {} } or nil
-        elseif not pending then
-            return nil
-        elseif kind == "P" then
-            decodeProfession(pending, rest)
-        elseif kind == "C" or kind == "I" then
-            decodeProfessionChunk(pending, kind, rest)
-        elseif kind == "E" then
-            local done = pending
-            pending = nil
-            if done and rest == done.hash and Sync.Hash(done.professions) == done.hash then
-                return done.professions, done.hash, done.owner, done.stamp
-            end
-        end
-        return nil
-    end
-    return decoder
-end
-
--- Digests -------------------------------------------------------------------
 
 local function shortName(name)
     return (tostring(name or ""):gsub("%-[^%-]*$", ""))
-end
-
--- Bucket 0-15 an owner falls in.
-function Sync.BucketOf(owner)
-    return tonumber(Sync.Djb2(owner):sub(-4), 16) % Sync.BUCKETS
-end
-
--- state = { [owner] = { hash, stamp } } -> 64 hex digits, 4 per bucket.
-function Sync.Digest(state)
-    local buckets = {}
-    for b = 0, Sync.BUCKETS - 1 do
-        buckets[b] = {}
-    end
-    for _, owner in ipairs(sortedKeys(state)) do
-        local list = buckets[Sync.BucketOf(owner)]
-        list[#list + 1] = owner .. "=" .. state[owner].hash
-    end
-    local out = {}
-    for b = 0, Sync.BUCKETS - 1 do
-        out[#out + 1] = #buckets[b] > 0 and Sync.Djb2(table.concat(buckets[b], ",")):sub(1, 4) or "0000"
-    end
-    return table.concat(out)
-end
-
--- Buckets (0-based) where two digests differ.
-function Sync.DiffBuckets(a, b)
-    local out = {}
-    for i = 0, Sync.BUCKETS - 1 do
-        if a:sub(i * 4 + 1, i * 4 + 4) ~= b:sub(i * 4 + 1, i * 4 + 4) then
-            out[#out + 1] = i
-        end
-    end
-    return out
-end
-
--- What to do about a bucket list someone posted, against what we hold:
--- wanted = owners whose listed copy is newer or unknown to us;
--- offer = owners where we hold something newer, or that the list lacks.
--- skip(owner) leaves out ourselves and people who left.
-function Sync.Compare(list, state, bucket, skip)
-    local wanted, offer = {}, {}
-    for _, owner in ipairs(sortedKeys(list)) do
-        local e, mine = list[owner], state[owner]
-        if not (skip and skip(owner)) then
-            if not mine or (mine.hash ~= e.hash and Sync.Newer(e, mine)) then
-                wanted[#wanted + 1] = owner
-            elseif mine.hash ~= e.hash then
-                offer[#offer + 1] = owner
-            end
-        end
-    end
-    for _, owner in ipairs(sortedKeys(state)) do
-        if not list[owner] and Sync.BucketOf(owner) == bucket and not (skip and skip(owner)) then
-            offer[#offer + 1] = owner
-        end
-    end
-    return wanted, offer
 end
 
 -- Transport -----------------------------------------------------------------
@@ -379,6 +52,35 @@ local function now()
     return ns.Now()
 end
 
+local sessionGuild, resetSession
+local sessionId = 0
+
+-- A guild change can reach the chat API before PLAYER_GUILD_UPDATE. Recheck
+-- before dispatch as well as on events. A missing guild name can be temporary,
+-- but if a send is due we cannot safely assume its destination.
+local function currentGuild(dispatching)
+    local joined = IsInGuild()
+    local guild = joined and GetGuildInfo and GetGuildInfo("player")
+    if guild == "" then guild = nil end
+    if joined and not guild and not dispatching then return nil end
+    if sessionGuild and guild ~= sessionGuild then
+        resetSession()
+    end
+    sessionGuild = guild
+    return guild
+end
+
+-- Some timers retain old owner names and hashes even after the queues reset.
+local function afterGuild(delay, callback)
+    local id = sessionId
+    C_Timer.After(delay, function()
+        currentGuild(true)
+        if id == sessionId then
+            callback()
+        end
+    end)
+end
+
 -- Outgoing lines: control lines go ahead of copies; a copy's lines carry a
 -- tag (its owner) so a copy someone else already sent can be dropped.
 local queue, pumping = {}, false
@@ -386,8 +88,14 @@ local queue, pumping = {}, false
 -- Sends one line every 0.25s; a throttled (or refused) line is retried
 -- after a second, up to 10 times. An error drops the line, not the queue.
 local function pump()
+    local guild = currentGuild(queue[1] ~= nil)
     local item = queue[1]
     if not item then
+        pumping = false
+        return
+    end
+    if item.channel == "GUILD" and not guild then
+        resetSession()
         pumping = false
         return
     end
@@ -506,7 +214,7 @@ function Sync.LearnSelf(sender)
     Sync.selfName = sender
     if Sync.ownWaiting then
         Sync.ownWaiting = false
-        C_Timer.After(1, function() Sync.SendOwnSoon() end)
+        afterGuild(1, function() Sync.SendOwnSoon() end)
     end
     if ns.char then
         ns.char.fullName = sender
@@ -522,7 +230,7 @@ end
 
 -- Saved guild data: db.guilds[guild][owner] = { professions, hash, stamp, updated, via }.
 function Sync.GuildData()
-    local guild = IsInGuild() and GetGuildInfo("player")
+    local guild = currentGuild()
     if not guild then
         return nil
     end
@@ -677,7 +385,7 @@ function schedule(owner, delay)
     end
     local token = {}
     pendingSend[owner] = token
-    C_Timer.After(delay, function()
+    afterGuild(delay, function()
         if pendingSend[owner] == token then
             pendingSend[owner] = nil
             sendCopy(owner)
@@ -729,7 +437,9 @@ local function haveOrNewer(owner, hash, stamp)
     if not entry then
         return false
     end
-    return entry.hash == hash or (stamp ~= nil and entryStamp(entry) >= stamp)
+    if entry.hash == hash then return true end
+    if not stamp or not entry.hash then return false end
+    return not Sync.Newer({ hash = hash, stamp = stamp }, { hash = entry.hash, stamp = entryStamp(entry) })
 end
 
 local function askedRecently(owner, hash)
@@ -748,7 +458,7 @@ local function flushAsks()
     local asked = wanted
     wanted = {}
     -- No copy came: ask once more after the timeout (unless a newer copy arrived).
-    C_Timer.After(REQUEST_TIMEOUT + 5, function()
+    afterGuild(REQUEST_TIMEOUT + 5, function()
         for owner, w in pairs(asked) do
             if not haveOrNewer(owner, w.hash, w.stamp) and retried[owner] ~= w.hash then
                 retried[owner] = w.hash
@@ -773,7 +483,7 @@ function want(owner, hash, stamp)
     wanted[owner] = { hash = hash, stamp = stamp }
     if not askPending then
         askPending = true
-        C_Timer.After(jitter("ask"), flushAsks)
+        afterGuild(jitter("ask"), flushAsks)
     end
 end
 
@@ -898,7 +608,7 @@ local function scheduleList(to, bucket)
     end
     local token = {}
     pendingList[key] = token
-    C_Timer.After(jitter(key), function()
+    afterGuild(jitter(key), function()
         if pendingList[key] == token then
             pendingList[key] = nil
             postList(to, bucket)
@@ -969,7 +679,7 @@ function handlers.H(sender, rest)
     debug("hello from " .. sender)
     if not presencePending then
         presencePending = true
-        C_Timer.After(math.random() * 6, function()
+        afterGuild(math.random() * 6, function()
             presencePending = false
             control("A:" .. Sync.VERSION .. ":" .. Sync.MyHash())
         end)
@@ -1157,6 +867,7 @@ function Sync.OnMessage(prefix, text, channel, sender)
     if prefix ~= Sync.PREFIX or not sender or channel ~= "GUILD" then
         return -- guild only: nobody outside it can send there
     end
+    if not currentGuild() then return end
     local code = text:match("^H:%d+:%x+:(%x+):")
     local me = UnitName("player") or ""
     local sep = me ~= "" and sender:sub(#me + 1, #me + 1) or ""
@@ -1189,7 +900,13 @@ function Sync.RequestRoster()
 end
 
 -- Clears per-guild session state when switching to a different guild mid-session.
-local function resetSession()
+function resetSession()
+    sessionId = sessionId + 1
+    -- The existing pump timer will drain any new queue, preserving pacing.
+    queue = {}
+    Sync.helloGuild, Sync.ownWaiting = nil, false
+    lastOwnAt, lastSkillsAt = -math.huge, -math.huge
+    askPending = false
     Sync.seen = {}
     decoders = {}
     requested, wanted, retried = {}, {}, {}
@@ -1207,6 +924,7 @@ end
 -- buckets that differ. Otherwise (a scan changed something): schedule a
 -- broadcast of our recipes.
 function Sync.Announce(force, tries)
+    local guild = currentGuild()
     if not IsInGuild() or not ns.char then
         return
     end
@@ -1214,18 +932,14 @@ function Sync.Announce(force, tries)
         scheduleOwn(true)
         return
     end
-    if not Sync.GuildData() then
+    if not guild then
         -- The guild name isn't known yet right after login: try again
         -- (every 5s for 5 minutes; joining a guild also calls this).
         tries = (tries or 0) + 1
         if tries <= 60 then
-            C_Timer.After(5, function() Sync.Announce(true, tries) end)
+            afterGuild(5, function() Sync.Announce(true, tries) end)
         end
         return
-    end
-    local guild = GetGuildInfo("player")
-    if Sync.helloGuild and Sync.helloGuild ~= guild then
-        resetSession()
     end
     Sync.helloGuild = guild
     Sync.RequestRoster()
@@ -1236,7 +950,8 @@ end
 -- Said hello in the guild we're in now? Otherwise (joined one, or the
 -- login hello gave up) say it.
 function Sync.EnsureHello()
-    if IsInGuild() and GetGuildInfo("player") and Sync.helloGuild ~= GetGuildInfo("player") then
+    local guild = currentGuild()
+    if guild and Sync.helloGuild ~= guild then
         Sync.Announce(true)
     end
 end
@@ -1250,7 +965,7 @@ function Sync.Check(immediate)
         return
     end
     if immediate ~= true then
-        C_Timer.After(math.random() * 60, function() Sync.Check(true) end)
+        afterGuild(math.random() * 60, function() Sync.Check(true) end)
         return
     end
     Sync.RequestRoster()

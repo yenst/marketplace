@@ -23,13 +23,14 @@ local BUILD_BATCH = 200
 local BUILD_BUDGET_MS = 2
 local PRIME_BG_BATCH = 15
 local PRIME_BG_INTERVAL = 0.25
+local LOAD_RETRY_DELAY = 1
 local PRIME_COMBAT_WAIT = 1.0
 local REDRAW_DEBOUNCE = 0.25
 local AGE_REFRESH_SECONDS = 15
 local AUCTIONEER_ICON = "Interface\\Minimap\\Tracking\\Auctioneer"
 local AUCTIONATOR_LOGO = "Interface\\AddOns\\Auctionator\\Images\\Logo"
 
-local root, callbacks
+local root, window, callbacks
 local state = { query = "", classID = "all", sort = "price_desc", craftableOnly = false, offset = 0, selected = nil }
 local model = {
     snapshot = nil, entries = {}, byID = {}, items = {}, categories = {},
@@ -37,11 +38,15 @@ local model = {
 }
 local loadQueue, loadIndex, loadGen = nil, 1, 0
 local buildGen = 0
-local requested = {}
+local changedNames = {}
 local redrawQueued = false
 local ageElapsed = 0
 
 -- Game item helpers ---------------------------------------------------------
+
+local function tabVisible()
+    return root and root:IsShown() and window:IsShown()
+end
 
 local function liveItemName(id)
     if C_Item and C_Item.GetItemNameByID then
@@ -126,11 +131,12 @@ local function itemClassName(classID)
     return "Category " .. classID
 end
 
-local function requestItemLoad(id)
-    if requested[id] then
+local function requestItemLoad(e)
+    if e.requested then
         return false
     end
-    requested[id] = true
+    e.requested = true
+    local id = e.id
     if C_Item and C_Item.RequestLoadItemDataByID then
         C_Item.RequestLoadItemDataByID(id)
     elseif Item and Item.CreateFromItemID then
@@ -161,16 +167,6 @@ end
 local function isFavorite(itemID)
     local favs = itemID and ns.db and ns.db.ahFavorites
     return favs and favs[itemID] == true or false
-end
-
-local function filterOpts()
-    return {
-        query = state.query,
-        classID = state.classID,
-        craftableOnly = state.craftableOnly,
-        sort = state.sort,
-        favorites = ns.db and ns.db.ahFavorites,
-    }
 end
 
 local function setStar(tex, on, offAlpha)
@@ -695,6 +691,7 @@ local function onTabUpdate(_, elapsed)
 end
 
 function AuctionTab.Build(parent, opts)
+    window = parent
     callbacks = opts or {}
     root = CreateFrame("Frame", nil, parent)
     root:SetAllPoints()
@@ -728,7 +725,7 @@ local function stopNameLoader()
 end
 
 local function pumpNameLoader(gen)
-    if gen ~= loadGen or not (root and root:IsShown()) or not loadQueue then
+    if gen ~= loadGen or not tabVisible() or not loadQueue then
         return
     end
     -- Pause background server queries during combat so FPS and tooltips stay smooth.
@@ -742,7 +739,7 @@ local function pumpNameLoader(gen)
     while loadIndex <= #loadQueue and sent < PRIME_BG_BATCH do
         local e = loadQueue[loadIndex]
         loadIndex = loadIndex + 1
-        if not e.name and requestItemLoad(e.id) then
+        if not e.name and requestItemLoad(e) then
             sent = sent + 1
         end
     end
@@ -761,13 +758,13 @@ local function startNameLoader()
     stopNameLoader()
     local queue, seen = {}, {}
     for _, e in ipairs(model.items) do
-        if not e.name and not requested[e.id] and not seen[e.id] then
+        if not e.name and not e.requested and not seen[e.id] then
             seen[e.id] = true
             queue[#queue + 1] = e
         end
     end
     for _, e in ipairs(model.entries) do
-        if not e.name and not requested[e.id] and not seen[e.id] then
+        if not e.name and not e.requested and not seen[e.id] then
             seen[e.id] = true
             queue[#queue + 1] = e
         end
@@ -795,6 +792,8 @@ end
 local function commitBuild(snap, version, realm, builtDay, entries, byID, seenClass, named)
     model.snapshot = snap
     model.entries = entries
+    model.order = nil
+    changedNames = {}
     model.byID = byID
     model.namedCount = named
     model.categories = buildCategories(seenClass)
@@ -803,8 +802,8 @@ local function commitBuild(snap, version, realm, builtDay, entries, byID, seenCl
     model.builtDay = builtDay
     model.built = true
     model.building = false
-    model.needsDraw = not (root and root:IsShown())
-    if root and root:IsShown() then
+    model.needsDraw = not tabVisible()
+    if tabVisible() then
         ageElapsed = 0
         drawHeader()
         drawFooter()
@@ -901,21 +900,45 @@ startBuild = function()
     end
 end
 
+local function resolveEntry(e)
+    if not e or e.name then
+        return false
+    end
+    local name, quality = resolveItem(e.id)
+    if not name then
+        return false
+    end
+    e.name, e.nameLower, e.quality = name, name:lower(), quality
+    model.namedCount = model.namedCount + 1
+    if model.order == "name" then
+        changedNames[e.id] = e
+    end
+    return true
+end
+
 local function updateAllMissingNames()
-    local newlyLoaded = 0
+    local updated = false
     for _, e in ipairs(model.entries) do
-        if not e.name then
-            local name, quality = resolveItem(e.id)
-            if name then
-                e.name = name
-                e.nameLower = name:lower()
-                e.quality = quality
-                model.namedCount = model.namedCount + 1
-                newlyLoaded = newlyLoaded + 1
-            end
+        if resolveEntry(e) then
+            updated = true
         end
     end
-    return newlyLoaded
+    return updated
+end
+
+local function filteredItems()
+    if model.order ~= state.sort then
+        model.entries = AH.FilterItems(model.entries, { sort = state.sort })
+        model.order = state.sort
+    elseif next(changedNames) then
+        model.entries = AH.MergeItemNames(model.entries, changedNames)
+    end
+    changedNames = {}
+    local items = model.entries
+    if state.query ~= "" or state.classID ~= "all" or state.craftableOnly then
+        items = AH.MatchingItems(items, state)
+    end
+    return AH.PinFavorites(items, ns.db and ns.db.ahFavorites)
 end
 
 local function findSelectedEntry()
@@ -1001,7 +1024,7 @@ function AuctionTab.DrawList()
         row:SetShown(e ~= nil)
         if e then
             if not e.name then
-                requestItemLoad(e.id)
+                requestItemLoad(e)
             end
             paintRowStar(row, false)
             local nextEntry = items[idx + 1]
@@ -1022,7 +1045,7 @@ function AuctionTab.DrawList()
         for i = state.offset + ROWS + 1, last do
             local e = items[i]
             if e and not e.name then
-                requestItemLoad(e.id)
+                requestItemLoad(e)
             end
         end
     end
@@ -1099,7 +1122,7 @@ drawFooter = function()
 end
 
 function AuctionTab.DrawSync()
-    if not (root and root:IsShown()) then
+    if not tabVisible() then
         return
     end
     local disabled = ns.db and ns.db.settings and ns.db.settings.ahSync == false
@@ -1133,8 +1156,10 @@ function AuctionTab.SetSort(sortID)
     if ns.db and ns.db.settings then
         ns.db.settings.ahSort = sortID
     end
-    if root and root:IsShown() then
+    if tabVisible() then
         AuctionTab.ApplyFilters()
+    else
+        model.needsDraw = true
     end
 end
 
@@ -1142,9 +1167,8 @@ function AuctionTab.ClearNameCache()
     if ns.db then
         ns.db.itemNames = {}
     end
-    requested = {}
     model.built = false
-    if root and root:IsShown() then
+    if tabVisible() then
         AuctionTab.Refresh(true)
     end
 end
@@ -1164,7 +1188,7 @@ function AuctionTab.ApplyFilters()
     local sortInfo = AH.SortInfo(state.sort) or AH.SORTS[1]
     root.sort:SetLabel(sortInfo.buttonLabel)
 
-    model.items = AH.FilterItems(model.entries, filterOpts())
+    model.items = filteredItems()
     ensureSelection()
     AuctionTab.DrawList()
     AuctionTab.DrawDetail()
@@ -1179,12 +1203,13 @@ local function queueRedraw()
     redrawQueued = true
     local function finish()
         redrawQueued = false
-        if not (root and root:IsShown()) then
+        if not tabVisible() then
+            model.needsDraw = true
             return
         end
         drawHeader()
         if (state.query or "") ~= "" or state.sort == "name" then
-            model.items = AH.FilterItems(model.entries, filterOpts())
+            model.items = filteredItems()
             ensureSelection()
         end
         AuctionTab.DrawList()
@@ -1198,7 +1223,7 @@ local function queueRedraw()
 end
 
 function AuctionTab.Refresh(force)
-    if not (root and root:IsShown()) then
+    if not tabVisible() then
         return
     end
     if AH.HookScans then
@@ -1228,34 +1253,48 @@ function AuctionTab.Refresh(force)
     startBuild()
 end
 
--- O(1) handler for ITEM_DATA_LOAD_RESULT / GET_ITEM_INFO_RECEIVED: updates
--- only the arriving itemID and coalesces UI redraws.
+-- Both WoW events can report the same failure. Allow one retry per entry
+-- and snapshot, deferring hidden tabs to the normal background loader.
+local function retryLoad(e)
+    if not e or e.name or e.retried or not e.requested then
+        return
+    end
+    e.retried = true
+    local function retry()
+        if e.name or model.byID[e.id] ~= e then
+            return
+        end
+        if tabVisible() and InCombatLockdown and InCombatLockdown() then
+            C_Timer.After(PRIME_COMBAT_WAIT, retry)
+            return
+        end
+        e.requested = nil
+        if tabVisible() then
+            requestItemLoad(e)
+        end
+    end
+    C_Timer.After(LOAD_RETRY_DELAY, retry)
+end
+
+-- Retain late results across tab switches, deferring only the redraw.
 function AuctionTab.OnItemLoaded(itemID, success)
-    if not (root and root:IsShown()) or not model.built then
+    if not model.built then
         return
     end
     if itemID then
-        if success == false then
-            return
-        end
         local e = model.byID[itemID]
-        if not e or e.name then
+        if success == false or not resolveEntry(e) then
+            retryLoad(e)
             return
         end
-        local name, quality = resolveItem(itemID)
-        if not name then
-            return
-        end
-        e.name = name
-        e.nameLower = name:lower()
-        e.quality = quality
-        model.namedCount = model.namedCount + 1
-        queueRedraw()
+    elseif not updateAllMissingNames() then
         return
     end
-    if updateAllMissingNames() > 0 then
-        queueRedraw()
+    if not tabVisible() then
+        model.needsDraw = true
+        return
     end
+    queueRedraw()
 end
 
 AuctionTab.ItemDataArrived = AuctionTab.OnItemLoaded
@@ -1269,7 +1308,7 @@ Theme.OnChange(function()
     for _, row in ipairs(root.rows or {}) do
         row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
     end
-    if root:IsShown() then
+    if tabVisible() then
         AuctionTab.DrawList()
     end
 end)

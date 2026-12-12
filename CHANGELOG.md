@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.23
+
+**Guild auction prices require both players to update to 0.1.23 or later.** Complete a full Auctionator scan after updating to share fresh prices. Recipe sharing still works with older versions.
+
+- Guild changes clear queued recipe messages and retries. Recipe refresh now handles conflicting copies with identical timestamps consistently.
+- Character migration waits for recipe verification and checks realm and class. Unlearning the final profession withdraws its recipes after a second spellbook check.
+- Shared prices retain the day each item was observed, so older prices no longer appear fresh when guildmates relay a scan.
+- Large scans get extra preparation time. Active transfers are protected from competing broadcasts, and turning off guild price sync cancels pending imports.
+- Auction searches reuse sorted results, keep favorites pinned and pick up item names that load while another tab is open.
+- Manual packaging stops on smoke-test failures.
+
 ## 0.1.22
 
 - Opt-in Mail Recipe Suggestions:

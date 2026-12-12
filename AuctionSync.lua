@@ -4,21 +4,20 @@ local _, ns = ...
 -- messages on GUILD (prefix "MktAH", separate from recipe sync's "Marketplace"
 -- so older clients ignore it cleanly).
 --
--- Wire protocol (version 1):
---   Q:1:<myStamp>                        "anyone have AH data newer than this?"
---   O:1:<stamp>:<count>:<hash>           "I have a newer scan" (jittered; newer wins)
---   G:1:<to>:<stamp>:<hash>              "please send that scan to the guild"
---   S:1:<stamp>:<count>:<hash>:<scanner> start of snapshot stream
---   D:1:<hash>:<seq>:<packed>            delta-packed (idDelta, price) via Sync.PackInt
---   E:1:<hash>:<totalSeq>                end of stream (verified by count + hash)
+-- Wire protocol (version 2):
+--   Q:2:<myStamp>                        "anyone have AH data newer than this?"
+--   P:2:<queryStamp>                     still preparing a large snapshot
+--   O:2:<stamp>:<count>:<hash>           "I have a newer scan" (jittered; newer wins)
+--   G:2:<to>:<stamp>:<hash>              "please send that scan to the guild"
+--   S:2:<stamp>:<count>:<hash>:<scanner> start of snapshot stream
+--   D:2:<hash>:<seq>:<packed>            delta-packed (idDelta, price, dayCode) via Sync.PackInt
+--   E:2:<hash>:<totalSeq>                end of stream (verified by count + hash)
 --
 -- Everything travels on GUILD, so any other online guildmate who is behind
 -- also receives the snapshot passively when one person clicks Refresh.
-local AuctionSync = {}
-ns.AuctionSync = AuctionSync
+local AuctionSync = ns.AuctionSync
 
 AuctionSync.PREFIX = "MktAH"
-AuctionSync.VERSION = "1"
 AuctionSync.REQUEST_GAP = 30
 AuctionSync.OFFER_WAIT = 4
 AuctionSync.TRANSFER_STALL = 15
@@ -26,21 +25,12 @@ AuctionSync.PASSIVE_INTERVAL = 900  -- 15 minutes between passive checks
 AuctionSync.PASSIVE_MIN_DELTA = 300 -- ignore passive offers <5 min newer than ours
 AuctionSync.SCAN_ANNOUNCE_DELAY = 10
 
-local MAX_LINE = 250
 local MAX_ITEMS = 50000
-local MAX_PRICE = 99999999999
+local PREPARING_DELAY = 2
+local PREPARING_WAIT = 60
 local SEND_TAG = "@ah_send"
-local CLOCK_SKEW = 3600
-local COLLECT_BATCH = 500
-local HASH_BATCH = 250
-local ENCODE_BATCH = 150
-local SLICE_BUDGET_MS = 1.5
-local BG_SLICE_DELAY = 0.02
+local CONTROL_TAG = "@ah_control"
 local COMBAT_RETRY_WAIT = 1
-
-local function cleanField(text)
-    return (tostring(text or ""):gsub("[:;=,]", " "))
-end
 
 local function shortName(name)
     if ns.Data and ns.Data.ShortName then
@@ -49,318 +39,16 @@ local function shortName(name)
     return (tostring(name or ""):gsub("%-[^%-]*$", ""))
 end
 
-local function isValidPriceEntry(id, price)
-    return type(id) == "number" and id > 0 and id == math.floor(id)
-        and type(price) == "number" and price > 0 and price <= MAX_PRICE
-end
-
-local function sortedIDs(prices)
-    local ids = {}
-    for id, price in pairs(prices or {}) do
-        if isValidPriceEntry(id, price) then
-            ids[#ids + 1] = id
-        end
-    end
-    table.sort(ids)
-    return ids
-end
-
-local function hashSortedIDs(prices, ids)
-    local h = ns.Sync.DJB2_INIT
-    local parts, first = {}, true
-    for i = 1, #ids do
-        local id = ids[i]
-        parts[#parts + 1] = id .. "=" .. math.floor(prices[id] + 0.5)
-        if #parts >= HASH_BATCH or i == #ids then
-            local chunk = table.concat(parts, ",")
-            if not first then
-                chunk = "," .. chunk
-            end
-            h = ns.Sync.Djb2Step(h, chunk)
-            first = false
-            parts = {}
-        end
-    end
-    return string.format("%08x", h)
-end
-
--- Codec ---------------------------------------------------------------------
-
--- Deterministic 8-hex fingerprint of a price map { [itemID] = copper }.
-function AuctionSync.Hash(prices)
-    return hashSortedIDs(prices, sortedIDs(prices))
-end
-
-local function newEncodeState(stamp, count, hash, scanner)
-    return {
-        lines = {
-            string.format("S:%s:%d:%d:%s:%s", AuctionSync.VERSION, math.floor(stamp or 0), count, hash, cleanField(scanner or "")),
-        },
-        hash = hash,
-        prevID = 0,
-        seq = 1,
-        line = string.format("D:%s:%s:%d:", AuctionSync.VERSION, hash, 1),
-        inLine = 0,
-    }
-end
-
-local function packOneID(st, id, price)
-    local pair = ns.Sync.PackInt(id - st.prevID) .. ns.Sync.PackInt(math.floor(price + 0.5))
-    if st.inLine > 0 and #st.line + #pair > MAX_LINE then
-        st.lines[#st.lines + 1] = st.line
-        st.seq = st.seq + 1
-        st.line = string.format("D:%s:%s:%d:", AuctionSync.VERSION, st.hash, st.seq)
-        st.inLine = 0
-    end
-    st.line = st.line .. pair
-    st.inLine = st.inLine + 1
-    st.prevID = id
-end
-
-local function finishEncodeState(st)
-    if st.inLine > 0 then
-        st.lines[#st.lines + 1] = st.line
-    else
-        st.seq = 0
-    end
-    st.lines[#st.lines + 1] = string.format("E:%s:%s:%d", AuctionSync.VERSION, st.hash, st.seq)
-    return st.lines, st.seq
-end
-
--- Encodes a price snapshot into addon-message lines <= MAX_LINE bytes.
--- Returns lines, hash, count, totalSeq.
-function AuctionSync.Encode(prices, stamp, scanner)
-    local ids = sortedIDs(prices)
-    local count = #ids
-    local hash = hashSortedIDs(prices, ids)
-    local st = newEncodeState(stamp, count, hash, scanner)
-    for _, id in ipairs(ids) do
-        packOneID(st, id, prices[id])
-    end
-    local lines, seq = finishEncodeState(st)
-    return lines, hash, count, seq
-end
-
--- Time-sliced collect -> sort -> djb2 hash across frames with small budgets
--- and inter-slice breathing room so background sync never drops FPS.
--- Calls onDone(hash, sortedIDs) unless isCancelled() returns true.
-local function hashAsync(prices, onDone, isCancelled)
-    if not (C_Timer and C_Timer.After) then
-        local ids = sortedIDs(prices)
-        if not (isCancelled and isCancelled()) then
-            onDone(hashSortedIDs(prices, ids), ids)
-        end
-        return
-    end
-    local ids, cursor = {}, nil
-    local h, idx, first = ns.Sync.DJB2_INIT, 1, true
-
-    local function hashStep()
-        if isCancelled and isCancelled() then
-            return
-        end
-        local startMs = debugprofilestop and debugprofilestop() or nil
-        local parts, done = {}, 0
-        while idx <= #ids and done < HASH_BATCH do
-            local id = ids[idx]
-            parts[#parts + 1] = id .. "=" .. math.floor(prices[id] + 0.5)
-            idx = idx + 1
-            done = done + 1
-            if startMs and done % 25 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
-                break
-            end
-        end
-        if #parts > 0 then
-            local chunk = table.concat(parts, ",")
-            if not first then
-                chunk = "," .. chunk
-            end
-            h = ns.Sync.Djb2Step(h, chunk)
-            first = false
-        end
-        if idx > #ids then
-            onDone(string.format("%08x", h), ids)
-            return
-        end
-        C_Timer.After(BG_SLICE_DELAY, hashStep)
-    end
-
-    local function sortStep()
-        if isCancelled and isCancelled() then
-            return
-        end
-        table.sort(ids)
-        C_Timer.After(BG_SLICE_DELAY, hashStep)
-    end
-
-    local function collectStep()
-        if isCancelled and isCancelled() then
-            return
-        end
-        local startMs = debugprofilestop and debugprofilestop() or nil
-        local done = 0
-        while done < COLLECT_BATCH do
-            local id, price = next(prices, cursor)
-            cursor = id
-            if id == nil then
-                if #ids > HASH_BATCH then
-                    -- Run table.sort on its own tick so collect + sort never stack in one frame.
-                    C_Timer.After(BG_SLICE_DELAY, sortStep)
-                else
-                    table.sort(ids)
-                    hashStep()
-                end
-                return
-            end
-            if isValidPriceEntry(id, price) then
-                ids[#ids + 1] = id
-            end
-            done = done + 1
-            if startMs and done % 50 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
-                break
-            end
-        end
-        C_Timer.After(BG_SLICE_DELAY, collectStep)
-    end
-
-    collectStep()
-end
-
--- Time-sliced snapshot encoder. Reuses preIds/preHash when already computed.
-local function encodeAsync(prices, stamp, scanner, preIds, preHash, onDone, isCancelled, deferFirst)
-    local function packAll(hash, ids)
-        if isCancelled and isCancelled() then
-            return
-        end
-        local st = newEncodeState(stamp, #ids, hash, scanner)
-        local idx = 1
-        local function packStep()
-            if isCancelled and isCancelled() then
-                return
-            end
-            local startMs = debugprofilestop and debugprofilestop() or nil
-            local done = 0
-            while idx <= #ids and done < ENCODE_BATCH do
-                local id = ids[idx]
-                packOneID(st, id, prices[id])
-                idx = idx + 1
-                done = done + 1
-                if startMs and done % 25 == 0 and (debugprofilestop() - startMs) >= SLICE_BUDGET_MS then
-                    break
-                end
-            end
-            if idx > #ids then
-                local lines, seq = finishEncodeState(st)
-                onDone(lines, hash, #ids, seq)
-                return
-            end
-            C_Timer.After(BG_SLICE_DELAY, packStep)
-        end
-        if deferFirst and C_Timer and C_Timer.After then
-            C_Timer.After(BG_SLICE_DELAY, packStep)
-        else
-            packStep()
-        end
-    end
-
-    if preIds and preHash then
-        packAll(preHash, preIds)
-        return
-    end
-    local function beginHash()
-        hashAsync(prices, packAll, isCancelled)
-    end
-    if deferFirst and C_Timer and C_Timer.After then
-        C_Timer.After(BG_SLICE_DELAY, beginHash)
-    else
-        beginHash()
-    end
-end
-
--- Stateful streaming decoder for incoming snapshot lines.
--- Computes the djb2 hash incrementally as strictly ascending chunks arrive, so
--- FinishDecode validates the transfer in O(1) without re-sorting or hashing.
-function AuctionSync.NewDecoder(stamp, count, hash, scanner)
-    return {
-        stamp = stamp,
-        count = count,
-        hash = hash,
-        scanner = scanner,
-        prices = {},
-        prevID = 0,
-        expectedSeq = 1,
-        got = 0,
-        hashState = ns.Sync.DJB2_INIT,
-        failed = false,
-    }
-end
-
-function AuctionSync.DecodeChunk(dec, seq, body)
-    if dec.failed or seq ~= dec.expectedSeq then
-        dec.failed = true
-        return false
-    end
-    dec.expectedSeq = seq + 1
-    local parts = {}
-    local pos, len = 1, #body
-    while pos <= len do
-        local delta, nextPos = ns.Sync.UnpackInt(body, pos)
-        if not delta or delta <= 0 then
-            dec.failed = true
-            return false
-        end
-        local price, afterPrice = ns.Sync.UnpackInt(body, nextPos)
-        if not price or price <= 0 or price > MAX_PRICE then
-            dec.failed = true
-            return false
-        end
-        dec.prevID = dec.prevID + delta
-        dec.prices[dec.prevID] = price
-        dec.got = dec.got + 1
-        if dec.got > dec.count then
-            dec.failed = true
-            return false
-        end
-        parts[#parts + 1] = dec.prevID .. "=" .. price
-        pos = afterPrice
-    end
-    if #parts > 0 then
-        local chunkText = table.concat(parts, ",")
-        if dec.got > #parts then
-            chunkText = "," .. chunkText
-        end
-        dec.hashState = ns.Sync.Djb2Step(dec.hashState, chunkText)
-    end
-    return true
-end
-
-function AuctionSync.FinishDecode(dec, totalSeq)
-    if dec.failed then
-        return nil, "corrupt"
-    end
-    if dec.expectedSeq - 1 ~= totalSeq then
-        return nil, "missing chunks"
-    end
-    if dec.got ~= dec.count then
-        return nil, "count mismatch"
-    end
-    if string.format("%08x", dec.hashState) ~= dec.hash then
-        return nil, "hash mismatch"
-    end
-    return dec.prices
-end
-
 -- Session state -------------------------------------------------------------
 
-local status = nil       -- { phase, at, done, got, total, from, imported, stamp, offers, gen, passive }
+local status = nil       -- { phase, at, done, got, total, from, imported, stamp, offers, deadline, passive }
 local sendStatus = nil   -- { hash, sent, total } while streaming our scan out
-local pendingOffer = nil -- { token, stamp, count, hash, rival }
-local pendingPull = nil  -- { token, hash } jittered auto-pull for an unsolicited offer
+local pendingOffer = nil -- { stamp, count, hash, rival }
+local pendingPull = nil  -- { token, stamp, count, hash } jittered auto-pull for an unsolicited offer
 local prepared = nil     -- { scannedAt, count, hash, prices, ids, by } cached for an active offer
 local incoming = nil     -- { sender, decoder }
 local lastPassiveAt = -math.huge
 local announceToken = nil
-local genCounter = 0
 local sessionGen = 0
 
 local function debug(msg)
@@ -383,11 +71,6 @@ local function inCombat()
     return InCombatLockdown ~= nil and InCombatLockdown() == true
 end
 
-local function nextGen()
-    genCounter = genCounter + 1
-    return genCounter
-end
-
 local function notify()
     if AuctionSync.OnState then
         AuctionSync.OnState()
@@ -395,7 +78,7 @@ local function notify()
 end
 
 local function sendControl(text)
-    ns.Sync.Send(AuctionSync.PREFIX, text, "GUILD", true)
+    ns.Sync.Send(AuctionSync.PREFIX, text, "GUILD", true, CONTROL_TAG)
 end
 
 local function currentStamp()
@@ -451,18 +134,28 @@ local function finishStatus(s, phase)
     scheduleCooldownClear(s)
 end
 
+-- A large transfer may have thousands of chunks. Move its deadline on each
+-- arrival and keep only one timer alive for the entire transfer.
 local function armStallTimer(s)
-    local gen = nextGen()
-    s.gen = gen
-    if not (C_Timer and C_Timer.After) then
-        return
-    end
-    C_Timer.After(AuctionSync.TRANSFER_STALL, function()
-        if status == s and s.gen == gen and not s.done then
-            incoming = nil
-            finishStatus(s, "failed")
+    if not (C_Timer and C_Timer.After) then return end
+    local active = s.deadline ~= nil
+    local clock = GetTime or time
+    s.deadline = clock() + AuctionSync.TRANSFER_STALL
+    if active then return end
+    local scheduled = s.deadline
+
+    local function check()
+        if status ~= s or s.done or not s.deadline then return end
+        local remaining = s.deadline - math.max(scheduled, clock())
+        if remaining > 0 then
+            scheduled = s.deadline
+            C_Timer.After(remaining, check)
+            return
         end
-    end)
+        incoming = nil
+        finishStatus(s, "failed")
+    end
+    C_Timer.After(AuctionSync.TRANSFER_STALL, check)
 end
 
 -- Outgoing streaming --------------------------------------------------------
@@ -489,7 +182,7 @@ local function startSending(snap, expectedHash, deferFirst)
     if not snap or snap.count == 0 then
         return
     end
-    if expectedHash and sendStatus and sendStatus.hash == expectedHash then
+    if sendStatus then
         return
     end
     local mySession = sessionGen
@@ -510,7 +203,7 @@ local function startSending(snap, expectedHash, deferFirst)
         return false
     end
 
-    encodeAsync(snap.prices, snap.scannedAt, snap.by or myDisplayName(), snap.ids, snap.hash, function(lines, hash)
+    AuctionSync.EncodeAsync(snap, snap.by or myDisplayName(), function(lines, hash)
         if mySession ~= sessionGen or sendStatus ~= s then
             return
         end
@@ -551,20 +244,40 @@ local function recordPendingRival(offer, stamp, count, hash)
     end
 end
 
+local function prepare(snap, hash, ids)
+    prepared = {
+        scannedAt = snap.scannedAt,
+        count = #ids,
+        hash = hash,
+        prices = snap.prices,
+        today = snap.today,
+        ages = snap.ages,
+        ids = ids,
+        by = snap.by or myDisplayName(),
+    }
+end
+
 local function scheduleOffer(peerStamp)
     if inCombat() then
         return
     end
-    if ns.AH and ns.AH.HasCachedSnapshot and ns.AH.HasCachedSnapshot() and currentStamp() <= peerStamp then
+    if currentStamp() <= peerStamp then
         return
     end
     local mySession = sessionGen
-    local token = {}
-    local offer = { token = token, rival = nil }
+    local offer = {}
     pendingOffer = offer
 
     local function stillValid()
         return mySession == sessionGen and pendingOffer == offer and not inCombat()
+    end
+
+    if C_Timer and C_Timer.After then
+        C_Timer.After(PREPARING_DELAY, function()
+            if stillValid() and not offer.rival then
+                sendControl("P:" .. AuctionSync.VERSION .. ":" .. peerStamp)
+            end
+        end)
     end
 
     local function onHashReady(snap, hash, ids)
@@ -576,20 +289,17 @@ local function scheduleOffer(peerStamp)
             pendingOffer = nil
             return
         end
-        prepared = {
-            scannedAt = snap.scannedAt,
-            count = snap.count,
-            hash = hash,
-            prices = snap.prices,
-            ids = ids,
-            by = snap.by or myDisplayName(),
-        }
-        offer.stamp, offer.count, offer.hash = snap.scannedAt, snap.count, hash
+        if #ids == 0 or #ids > MAX_ITEMS then
+            pendingOffer = nil
+            return
+        end
+        prepare(snap, hash, ids)
+        offer.stamp, offer.count, offer.hash = snap.scannedAt, #ids, hash
         local wait = 0.4 + math.random() * 1.8
         local function post()
             if stillValid() then
                 pendingOffer = nil
-                sendControl(string.format("O:%s:%d:%d:%s", AuctionSync.VERSION, snap.scannedAt, snap.count, hash))
+                sendControl(string.format("O:%s:%d:%d:%s", AuctionSync.VERSION, snap.scannedAt, #ids, hash))
             end
         end
         if C_Timer and C_Timer.After then
@@ -607,7 +317,7 @@ local function scheduleOffer(peerStamp)
             pendingOffer = nil
             return
         end
-        hashAsync(snap.prices, function(hash, ids)
+        AuctionSync.FingerprintAsync(snap, function(hash, ids)
             onHashReady(snap, hash, ids)
         end, function()
             return not stillValid()
@@ -625,18 +335,19 @@ local function scheduleAutoPull(sender, stamp, count, hash)
     if stamp < currentStamp() + AuctionSync.PASSIVE_MIN_DELTA then
         return
     end
-    if pendingPull and pendingPull.hash == hash then
+    if pendingPull and not offerBeats(stamp, count, hash, pendingPull.stamp, pendingPull.count, pendingPull.hash) then
         return
     end
     local mySession = sessionGen
     local token = {}
-    pendingPull = { token = token, hash = hash }
+    pendingPull = { token = token, hash = hash, stamp = stamp, count = count }
     local wait = 1.5 + math.random() * 3.0
     local function pull()
         if mySession ~= sessionGen or not (pendingPull and pendingPull.token == token) then
             return
         end
         pendingPull = nil
+        if status and not status.done then return end
         if not passiveEnabled() or inCombat() or incoming or sendStatus then
             return
         end
@@ -649,8 +360,9 @@ local function scheduleAutoPull(sender, stamp, count, hash)
             from = shortName(sender),
             total = count,
             wantHash = hash,
+            wantSender = sender,
+            wantStamp = stamp,
             passive = true,
-            gen = nextGen(),
         }
         status = s
         lastPassiveAt = time()
@@ -679,6 +391,14 @@ function handlers.Q(sender, rest)
     scheduleOffer(peerStamp)
 end
 
+function handlers.P(sender, rest)
+    if not status or status.phase ~= "asking" or ns.Sync.IsMe(sender) then return end
+    local version, stamp = rest:match("^(%d+):(%d+)$")
+    if version == AuctionSync.VERSION and tonumber(stamp) == status.stamp then
+        status.preparing = true
+    end
+end
+
 function handlers.O(sender, rest)
     local version, stampStr, countStr, hash = rest:match("^(%d+):(%d+):(%d+):(%x+)$")
     local stamp, count = tonumber(stampStr), tonumber(countStr)
@@ -700,6 +420,9 @@ function handlers.O(sender, rest)
                 count = count,
                 hash = hash,
             }
+            if status.extended then
+                status.choose()
+            end
         end
         return
     end
@@ -722,7 +445,7 @@ function handlers.G(sender, rest)
         return
     end
     pendingOffer = nil
-    if prepared and prepared.hash == hash then
+    if prepared and prepared.hash == hash and prepared.scannedAt == stamp then
         debug("streaming prepared scan (" .. prepared.count .. " items)")
         startSending(prepared, hash, true)
         return
@@ -752,11 +475,15 @@ function handlers.S(sender, rest)
         pendingPull = nil
     end
     lastPassiveAt = time()
-    local wantByRequest = status and (status.phase == "waiting" or status.phase == "asking") and status.wantHash == hash
-    if not wantByRequest then
-        if not passiveEnabled() or inCombat() or stamp <= currentStamp() then
+    -- Pin the selected transfer until completion or timeout. Other guild
+    -- broadcasts must not replace the decoder or interrupt a pending import.
+    if status and not status.done then
+        if status.phase ~= "waiting" or status.wantHash ~= hash or status.wantSender ~= sender
+            or status.wantStamp ~= stamp or status.total ~= count then
             return
         end
+    elseif not passiveEnabled() or inCombat() or stamp <= currentStamp() then
+        return
     end
     local who = (scanner and scanner ~= "") and scanner or shortName(sender)
     local dec = AuctionSync.NewDecoder(stamp, count, hash, who)
@@ -796,7 +523,17 @@ function handlers.D(sender, rest)
     end
 end
 
-local function importDecodedSnapshot(prices, safeStamp, scanner, s, mySession)
+local function importDecodedSnapshot(prices, safeStamp, scanner, s, mySession, days)
+    local realm = ns.AH.RealmKey()
+    local function cancelled()
+        if mySession ~= sessionGen or status ~= s then return true end
+        if not syncEnabled() or realm ~= ns.AH.RealmKey() then
+            AuctionSync.Reset()
+            notify()
+            return true
+        end
+        return false
+    end
     local function finishImport(count, imported)
         if mySession ~= sessionGen then
             return
@@ -813,17 +550,21 @@ local function importDecodedSnapshot(prices, safeStamp, scanner, s, mySession)
     end
 
     local function runImport()
-        if mySession ~= sessionGen then
+        if cancelled() then
             return
         end
         if inCombat() and C_Timer and C_Timer.After then
             C_Timer.After(COMBAT_RETRY_WAIT, runImport)
             return
         end
+        if safeStamp < currentStamp() then
+            finishStatus(s, "current")
+            return
+        end
         if ns.AH.ImportSnapshotAsync then
-            ns.AH.ImportSnapshotAsync(prices, safeStamp, scanner, finishImport)
+            ns.AH.ImportSnapshotAsync(prices, safeStamp, scanner, finishImport, days, cancelled)
         else
-            finishImport(ns.AH.ImportSnapshot(prices, safeStamp, scanner))
+            finishImport(ns.AH.ImportSnapshot(prices, safeStamp, scanner, days))
         end
     end
 
@@ -849,18 +590,15 @@ function handlers.E(sender, rest)
         return
     end
     local nowTime = ns.Now()
-    local safeStamp = math.min(dec.stamp, nowTime + CLOCK_SKEW)
-    if safeStamp > nowTime then
-        safeStamp = nowTime
-    end
+    local safeStamp = math.min(dec.stamp, nowTime)
     lastPassiveAt = time()
     local s = status and not status.done and status or { at = time() }
-    s.gen = nextGen() -- disarm transfer stall timer while importing
+    s.deadline = nil
     s.phase = "importing"
     s.from = dec.scanner
     status = s
     notify()
-    importDecodedSnapshot(prices, safeStamp, dec.scanner, s, sessionGen)
+    importDecodedSnapshot(prices, safeStamp, dec.scanner, s, sessionGen, dec.days)
 end
 
 function AuctionSync.OnMessage(prefix, text, channel, sender)
@@ -888,6 +626,15 @@ local function pickBestOffer(s)
             best = o
         end
     end
+    if not best and s.preparing and not s.extended and C_Timer and C_Timer.After then
+        s.extended = true
+        C_Timer.After(PREPARING_WAIT, s.choose)
+        return
+    end
+    if not best and s.extended then
+        finishStatus(s, "failed")
+        return
+    end
     if not best then
         local online = ns.Sync.PeersOnline and ns.Sync.PeersOnline() or 0
         finishStatus(s, online > 0 and "current" or "alone")
@@ -897,6 +644,8 @@ local function pickBestOffer(s)
     s.from = shortName(best.sender)
     s.total = best.count
     s.wantHash = best.hash
+    s.wantSender = best.sender
+    s.wantStamp = best.stamp
     debug("requesting scan from " .. s.from)
     sendControl(string.format("G:%s:%s:%d:%s", AuctionSync.VERSION, best.sender, best.stamp, best.hash))
     armStallTimer(s)
@@ -904,49 +653,25 @@ local function pickBestOffer(s)
 end
 
 local function startQuery(passive)
-    local mySession = sessionGen
     local s = {
         at = time(),
         phase = "asking",
         stamp = currentStamp(),
         offers = {},
         passive = passive == true,
-        gen = nextGen(),
     }
+    s.choose = function() pickBestOffer(s) end
+    pendingPull = nil
     status = s
     lastPassiveAt = time()
     notify()
 
-    local function dispatch(stamp)
-        if mySession ~= sessionGen or status ~= s or s.done then
-            return
-        end
-        if s.passive and inCombat() then
-            finishStatus(s, "current")
-            return
-        end
-        s.stamp = stamp
-        sendControl(string.format("Q:%s:%d", AuctionSync.VERSION, s.stamp))
-        local gen = s.gen
-        if C_Timer and C_Timer.After then
-            C_Timer.After(AuctionSync.OFFER_WAIT, function()
-                if mySession == sessionGen and status == s and s.gen == gen then
-                    pickBestOffer(s)
-                end
-            end)
-        else
-            pickBestOffer(s)
-        end
+    sendControl(string.format("Q:%s:%d", AuctionSync.VERSION, s.stamp))
+    if C_Timer and C_Timer.After then
+        C_Timer.After(AuctionSync.OFFER_WAIT, s.choose)
+    else
+        s.choose()
     end
-
-    if (ns.AH and ns.AH.HasCachedSnapshot and ns.AH.HasCachedSnapshot())
-        or not (ns.AH and ns.AH.BestSnapshotAsync and C_Timer and C_Timer.After) then
-        dispatch(currentStamp())
-        return true
-    end
-    bestSnapshotAsync(function(snap)
-        dispatch((snap and snap.scannedAt) or 0)
-    end, s.passive)
     return true
 end
 
@@ -1007,22 +732,16 @@ function AuctionSync.AnnounceScan(immediate)
             if not canPost() or not snap or snap.count == 0 or (snap.scannedAt or 0) <= 0 then
                 return
             end
-            hashAsync(snap.prices, function(hash, ids)
+            AuctionSync.FingerprintAsync(snap, function(hash, ids)
                 if not canPost() then
                     return
                 end
                 announceToken = nil
-                prepared = {
-                    scannedAt = snap.scannedAt,
-                    count = snap.count,
-                    hash = hash,
-                    prices = snap.prices,
-                    ids = ids,
-                    by = snap.by or myDisplayName(),
-                }
+                if #ids == 0 or #ids > MAX_ITEMS then return end
+                prepare(snap, hash, ids)
                 lastPassiveAt = time()
                 debug(string.format("announcing local scan (%d items)", snap.count))
-                sendControl(string.format("O:%s:%d:%d:%s", AuctionSync.VERSION, snap.scannedAt, snap.count, hash))
+                sendControl(string.format("O:%s:%d:%d:%s", AuctionSync.VERSION, snap.scannedAt, #ids, hash))
             end, function()
                 return not canPost()
             end)
@@ -1093,6 +812,7 @@ function AuctionSync.Reset()
     announceToken = nil
     lastPassiveAt = -math.huge
     ns.Sync.CancelTag(SEND_TAG)
+    ns.Sync.CancelTag(CONTROL_TAG)
 end
 
 function AuctionSync.Init()

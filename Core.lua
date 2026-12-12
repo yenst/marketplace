@@ -23,7 +23,7 @@ local function initDB()
             db.settings[key] = value
         end
     end
-    -- Your own characters' recipes, by "Name-Realm".
+    -- Your own characters' recipes, by GUID or legacy "Name-Realm".
     db.chars = db.chars or {}
     -- What guildmates shared, by guild name, then "Name-Realm".
     db.guilds = db.guilds or {}
@@ -50,6 +50,9 @@ local function realmFor(name, guid)
     local existing = guid and guid ~= "" and ns.db.chars[guid]
     if existing and existing.realm and existing.realm ~= "" then
         return existing.realm
+    end
+    if guid and guid ~= "" then
+        return "" -- A different GUID sharing our first name may be on another realm.
     end
     local best
     for _, c in pairs(ns.db.chars) do
@@ -97,7 +100,10 @@ local function verifiedProfession(p, cur)
     local recipes, cats = {}, {}
     for recipeID, cat in pairs(p.recipes or {}) do
         local r = getInfo and getInfo(recipeID)
-        if not r or r.learned then
+        if not r or r.learned == nil then
+            return nil, true -- Retry after the client can verify every legacy recipe.
+        end
+        if r.learned then
             recipes[recipeID] = cat
             copyCategories(p.categories, cat, cats)
         end
@@ -132,43 +138,60 @@ local function mergeVerifiedProfession(char, id, verified)
 end
 
 local function isLegacyMatch(old, c, shortFull)
-    if old.fullName then
-        return shortFull ~= nil and ns.Data.ShortName(old.fullName) == shortFull
+    if old.guid or old.class ~= c.class or old.name ~= c.name then
+        return false
     end
-    local sameRealm = old.realm == c.realm or old.realm == "" or c.realm == ""
-    return old.name == c.name and old.class == c.class and sameRealm
+    if old.realm and old.realm ~= "" and old.realm ~= c.realm then
+        return false
+    end
+    local known = old.fullName or old.rosterName
+    return not known or ns.Data.ShortName(known) == shortFull
 end
 
--- Migrates a pre-GUID entry ("Name-Realm" or "Name-") into the current
--- GUID-keyed character once we know our full name, without letting two
--- characters who share a first name inherit each other's professions.
+local function adoptVerified(old, c, infos)
+    local knownName = old.fullName or old.rosterName
+    local verified = {}
+    for id, p in pairs(old.professions or {}) do
+        local profession, unresolved = verifiedProfession(p, infos[id])
+        if unresolved then
+            return false
+        end
+        -- Without a surname, even one unmatched recipe may belong to another alt.
+        if not knownName and (not profession or ns.Scanner.Count(profession) ~= ns.Scanner.Count(p)) then
+            return false
+        end
+        verified[id] = profession
+    end
+    if not knownName and not next(verified) then
+        return false
+    end
+    for id, profession in pairs(verified) do
+        mergeVerifiedProfession(c, id, profession)
+    end
+    if knownName and old.shareStamp and (not c.shareStamp or old.shareStamp > c.shareStamp) then
+        c.shareStamp = old.shareStamp
+    end
+    return true
+end
+
+-- Migrate pre-GUID entries only once the spellbook can verify their recipes.
 function ns.AdoptLegacy(fullName)
     local c = ns.char
     if not (c and c.guid) then
         return
     end
-    local shortFull = fullName and fullName ~= "" and ns.Data.ShortName(fullName) or nil
-    local infos = ns.Scanner.ProfessionInfos and ns.Scanner.ProfessionInfos()
-    local toDelete = {}
+    local shortFull = ns.Data.ShortName(fullName)
+    local infos
     for k, old in pairs(ns.db.chars) do
-        if k ~= c.guid and not old.guid and isLegacyMatch(old, c, shortFull) then
-            if old.shareStamp and (not c.shareStamp or old.shareStamp > c.shareStamp) then
-                c.shareStamp = old.shareStamp
+        if k ~= c.guid and isLegacyMatch(old, c, shortFull) then
+            infos = infos or ns.Scanner.ProfessionInfos()
+            if not infos or not next(infos) then
+                return
             end
-            if old.class == c.class and infos then
-                c.professions = c.professions or {}
-                for id, p in pairs(old.professions or {}) do
-                    local verified = verifiedProfession(p, infos[id])
-                    if verified then
-                        mergeVerifiedProfession(c, id, verified)
-                    end
-                end
+            if adoptVerified(old, c, infos) then
+                ns.db.chars[k] = nil
             end
-            toDelete[#toDelete + 1] = k
         end
-    end
-    for _, k in ipairs(toDelete) do
-        ns.db.chars[k] = nil
     end
 end
 

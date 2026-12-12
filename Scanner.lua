@@ -5,6 +5,8 @@ local _, ns = ...
 -- the profession, learned or not; only learned ones count as craftable, but
 -- all of them go into the shared recipe cache (name, icon, output, reagents),
 -- so recipes guildmates share can be shown even if nobody here knows them.
+local EMPTY_CONFIRM_DELAY = 3
+local pendingEmpty
 local Scanner = {}
 ns.Scanner = Scanner
 -- Session-only metadata cache (not saved to SavedVariables so patches and
@@ -101,6 +103,9 @@ function Scanner.Store(char, profession, meta, now)
     if not profession then
         return nil
     end
+    if char == ns.char then
+        pendingEmpty = nil
+    end
     profession.scannedAt = now
     char.professions = char.professions or {}
     char.professions[profession.id] = profession
@@ -193,36 +198,26 @@ local function professionInfos()
     local out = {}
     for _, index in pairs({ GetProfessions() }) do
         local name, _, skill, maxSkill, _, _, skillLine = GetProfessionInfo(index)
-        if skillLine then
-            out[skillLine] = { name = name, skill = skill or 0, maxSkill = maxSkill or 0 }
+        if not skillLine or skillLine == 0 then
+            return nil -- A partial spellbook cannot establish which professions were dropped.
         end
+        out[skillLine] = { name = name, skill = skill or 0, maxSkill = maxSkill or 0 }
     end
-    return next(out) and out or nil
+    return out
 end
 Scanner.ProfessionInfos = professionInfos
-
-local function learnedProfessions()
-    local infos = professionInfos()
-    if not infos then
-        return nil
-    end
-    local set = {}
-    for id in pairs(infos) do
-        set[id] = true
-    end
-    return set
-end
 
 -- Forgets professions this character has since unlearned, so they stop
 -- being shared. Only when the client's list uses the same skill-line ID
 -- scheme (at least one learned ID matches a stored or known profession), so
 -- a different ID scheme can't wipe them all.
-function Scanner.DropUnlearned(char, learned)
-    learned = learned or learnedProfessions()
+-- learned is a skill-line keyed set or Scanner.ProfessionInfos() result.
+-- Empty results require confirmation by a later scan.
+function Scanner.DropUnlearned(char, learned, confirmedEmpty)
     if not (char and char.professions and learned) then
         return false
     end
-    local agrees = false
+    local agrees = confirmedEmpty and not next(learned)
     for id in pairs(learned) do
         if char.professions[id] or (ns.RecipeDB and ns.RecipeDB[id]) or (ns.Data and ns.Data.GATHERING and ns.Data.GATHERING[id]) then
             agrees = true
@@ -326,14 +321,32 @@ function Scanner.QuietScan(char, infos, T, catalog, now)
     return changed
 end
 
+local runQuietScan
+
 -- Runs a quiet scan right now and returns whether anything changed.
 -- full: also scan unlearned catalog recipes; false checks skills/new profs only.
-function Scanner.QuietRun(full)
+function Scanner.QuietRun(full, confirmedEmpty)
     if not ns.char then
         return false
     end
+    pendingEmpty = nil
     local infos = professionInfos()
-    local changed = Scanner.DropUnlearned(ns.char)
+    if not infos then
+        return false
+    end
+    -- At login the spellbook can be empty before skills load. Recheck once
+    -- before withdrawing the character's last profession from the guild.
+    if not next(infos) and not confirmedEmpty and next(ns.char.professions or {}) then
+        local token, char = {}, ns.char
+        pendingEmpty = token
+        C_Timer.After(EMPTY_CONFIRM_DELAY, function()
+            if pendingEmpty == token and ns.char == char then
+                runQuietScan(full, true)
+            end
+        end)
+        return false
+    end
+    local changed = Scanner.DropUnlearned(ns.char, infos, confirmedEmpty)
     local needsFull = full
     if not full then
         local skillChanged, newProf = Scanner.SyncSkills(ns.char, infos, ns.RecipeDB)
@@ -351,8 +364,8 @@ end
 -- skillsOnly: skip querying unlearned recipes unless a new profession appeared.
 local quietPending, quietFull = false, false
 
-local function runQuietScan(full)
-    if not Scanner.QuietRun(full) then
+function runQuietScan(full, confirmedEmpty)
+    if not Scanner.QuietRun(full, confirmedEmpty) then
         return
     end
     if ns.db.settings.debug then

@@ -846,21 +846,55 @@ do
     assert(ns.Sync.selfName == nil, "hello echo requires word/realm boundary after first name")
     UnitName = function() return "Allonsj" end
 
+    local legacy = MarketplaceDB.chars["Allonsj-Mirage"]
+    MarketplaceDB.chars["Allonsj-"] = {
+        name = "Allonsj", realm = "", class = "PALADIN",
+        professions = legacy.professions,
+    }
+    MarketplaceDB.chars["Allonsj-Elsewhere"] = {
+        name = "Allonsj", realm = "Elsewhere", class = "PALADIN",
+        fullName = "Allonsj Alpha-Elsewhere", shareStamp = 99999,
+        professions = legacy.professions,
+    }
+
     -- Now log in as Allonsj Alpha (GUID Player-1-ALPHA, PALADIN, Blacksmithing 215):
     -- migrates legacy Allonsj-Mirage safely, dropping unlearned recipes.
     UnitGUID = function() return "Player-1-ALPHA" end
     UnitClass = function() return "Paladin", "PALADIN", 2 end
-    GetProfessions = function() return 1 end
     ns.Sync.selfName = nil
     ns.Sync.helloGuild = nil
     fire("PLAYER_LOGIN")
     local alpha = MarketplaceDB.chars["Player-1-ALPHA"]
+    assert(MarketplaceDB.chars["Allonsj-Mirage"] == legacy, "empty spellbook defers migration")
+    GetProfessions = function() return 1 end
+    local recipeInfo = C_TradeSkillUI.GetRecipeInfo
+    C_TradeSkillUI.GetRecipeInfo = function() return nil end
+    fire("GUILD_ROSTER_UPDATE")
+    assert(MarketplaceDB.chars["Allonsj-Mirage"] == legacy, "unresolved recipes defer migration")
+    assert(not next(alpha.professions), "unknown recipes are not inherited")
+    C_TradeSkillUI.GetRecipeInfo = recipeInfo
+    fire("GUILD_ROSTER_UPDATE")
+    assert(MarketplaceDB.chars["Allonsj-Elsewhere"], "same full name on another realm stays separate")
+    assert(MarketplaceDB.chars["Allonsj-"], "partial name with conflicting recipes stays separate")
+    MarketplaceDB.chars["Allonsj-"] = nil
+    MarketplaceDB.chars["Allonsj-Elsewhere"] = nil
     assert(alpha and alpha.professions[164], "Alpha migrates its verified Blacksmithing profession")
     assert(alpha.professions[164].recipes[2665] == 7, "learned recipe kept")
     assert(alpha.professions[164].recipes[99999] == nil, "unlearned recipe dropped during legacy migration")
     assert(MarketplaceDB.chars["Allonsj-Mirage"] == nil, "legacy Allonsj-Mirage cleaned up after migration")
     assert(MarketplaceDB.chars["Player-1-BETA"] and next(MarketplaceDB.chars["Player-1-BETA"].professions) == nil,
         "Beta remains completely separate from Alpha")
+
+    local reads = 0
+    GetProfessions = function()
+        reads = reads + 1
+        if reads > 1 then return 1 end
+    end
+    fire("SKILL_LINES_CHANGED")
+    assert(alpha.professions[164], "a transient empty spellbook is retried")
+    GetProfessions = function() return nil end
+    fire("SKILL_LINES_CHANGED")
+    assert(not next(alpha.professions), "a second empty read withdraws the last profession")
 
     MarketplaceDB.chars["Player-1-ALPHA"] = nil
     MarketplaceDB.chars["Player-1-BETA"] = nil
@@ -964,21 +998,25 @@ do
     end
 
     win.ah.syncButton.scripts.OnClick(win.ah.syncButton)
-    assert(ahSent("^Q:1:"), "Check Guild broadcasts AH query over MktAH")
+    assert(ahSent("^Q:2:"), "Check Guild broadcasts AH query over MktAH")
 
     -- Dan offers a newer scan (from right now) with 3 items; Tester requests it.
     local newerStamp = time()
     local danPrices = { [2592] = 2200, [6887] = 5500, [7068] = 65000 }
     local danLines, danHash, danCount = ns.AuctionSync.Encode(danPrices, newerStamp, "Dan")
-    fire("CHAT_MSG_ADDON", "MktAH", string.format("O:1:%d:%d:%s", newerStamp, danCount, danHash), "GUILD", "Dan-Mirage")
-    -- Fire OFFER_WAIT timer so Tester sends G to Dan.
-    flush()
-    assert(ahSent("^G:1:Dan%-Mirage:" .. newerStamp .. ":" .. danHash), "Tester requests newer scan from Dan")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("O:2:%d:%d:%s", newerStamp, danCount, danHash), "GUILD", "Dan-Mirage")
+    -- Stop before the transfer timeout. A full drain also fires the timer
+    -- intended for a missing response, turning this into a passive import.
+    while #timers > 0 and not ahSent("^G:2:") do
+        table.remove(timers, 1)()
+    end
+    assert(ahSent("^G:2:Dan%-Mirage:" .. newerStamp .. ":" .. danHash), "Tester requests newer scan from Dan")
 
     -- Dan streams S / D / E over GUILD -> Tester imports into MarketplaceDB AND Auctionator.
     for _, line in ipairs(danLines) do
         fire("CHAT_MSG_ADDON", "MktAH", line, "GUILD", "Dan-Mirage")
     end
+    flush()
     assert(MarketplaceDB.ah["Mirage"] and MarketplaceDB.ah["Mirage"].prices[7068] == 65000, "guild scan saved to MarketplaceDB")
     assert(ahDB["7068"] and ahDB["7068"].m == 65000, "guild scan merged into Auctionator DB")
     assert(ahDB["2592"].m == 2200, "existing Auctionator item updated to newer guild price")
@@ -1003,11 +1041,15 @@ do
         local orig = tbl[name]
         tbl[name] = function(...) orig(...); fn(...) end
     end
+    local scanListener
+    Auctionator.FullScan = { Events = { ScanComplete = "FULL_SCAN_COMPLETE" } }
+    Auctionator.EventBus = { Register = function(_, listener) scanListener = listener end }
     assert(ns.AH.HookScans(), "late HookScans attaches once Auctionator is available")
     local scanItems = {}
     for i = 1, 20 do scanItems[tostring(9000 + i)] = { { price = 1000 } } end
     timers = {}
     Auctionator.Database:ProcessScan(scanItems)
+    scanListener:ReceiveEvent("FULL_SCAN_COMPLETE")
     flush()
     assert(win.ah.headSummary.text:find("Updated just now by Tester"), "local scan updates header timestamp and scanner: " .. tostring(win.ah.headSummary.text))
     ns.Now = origNow
@@ -1021,15 +1063,15 @@ do
     -- Reverse direction: Eve asks for newer AH data -> Tester offers and streams it on request.
     out = {}
     timers = {}
-    fire("CHAT_MSG_ADDON", "MktAH", "Q:1:100", "GUILD", "Eve-Mirage")
+    fire("CHAT_MSG_ADDON", "MktAH", "Q:2:100", "GUILD", "Eve-Mirage")
     flush()
-    assert(ahSent("^O:1:" .. newerStamp .. ":3:" .. danHash), "Tester offers its newer scan to Eve")
+    assert(ahSent("^O:2:" .. newerStamp .. ":3:" .. danHash), "Tester offers its newer scan to Eve")
     out = {}
-    fire("CHAT_MSG_ADDON", "MktAH", string.format("G:1:%s:%d:%s", ns.Sync.selfName, newerStamp, danHash), "GUILD", "Eve-Mirage")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("G:2:%s:%d:%s", ns.Sync.selfName, newerStamp, danHash), "GUILD", "Eve-Mirage")
     flush()
-    assert(ahSent("^S:1:" .. newerStamp .. ":3:" .. danHash), "Tester streams start line")
-    assert(ahSent("^D:1:" .. danHash .. ":1:"), "Tester streams packed data chunk")
-    assert(ahSent("^E:1:" .. danHash .. ":1$"), "Tester streams end line")
+    assert(ahSent("^S:2:" .. newerStamp .. ":3:" .. danHash), "Tester streams start line")
+    assert(ahSent("^D:2:" .. danHash .. ":1:"), "Tester streams packed data chunk")
+    assert(ahSent("^E:2:" .. danHash .. ":1$"), "Tester streams end line")
 
     -- Lazy item-name loading via ITEM_DATA_LOAD_RESULT updates rows in O(1) and caches names.
     ahDB["g:12640:60"] = { m = 90000, l = { [todayDay] = 90000 }, h = { [todayDay] = 90000 } }
@@ -1085,12 +1127,15 @@ do
     local bgStamp = time() + 600
     local bgPrices = { [2592] = 3333, [7068] = 77777 }
     local bgLines, bgHash, bgCount = ns.AuctionSync.Encode(bgPrices, bgStamp, "Dan")
-    fire("CHAT_MSG_ADDON", "MktAH", string.format("O:1:%d:%d:%s", bgStamp, bgCount, bgHash), "GUILD", "Dan-Mirage")
-    flush()
-    assert(ahSent("^G:1:Dan%-Mirage:" .. bgStamp .. ":" .. bgHash), "passive Auctionator user auto-pulls newer unsolicited offer while window is closed")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("O:2:%d:%d:%s", bgStamp, bgCount, bgHash), "GUILD", "Dan-Mirage")
+    while #timers > 0 and not ahSent("^G:2:") do
+        table.remove(timers, 1)()
+    end
+    assert(ahSent("^G:2:Dan%-Mirage:" .. bgStamp .. ":" .. bgHash), "passive Auctionator user auto-pulls newer unsolicited offer while window is closed")
     for _, line in ipairs(bgLines) do
         fire("CHAT_MSG_ADDON", "MktAH", line, "GUILD", "Dan-Mirage")
     end
+    flush()
     assert(not win.shown, "passive background sync does not pop the window open")
     assert(MarketplaceDB.ah["Mirage"].prices[7068] == 77777, "passive background sync saves newer prices")
 
@@ -1102,11 +1147,11 @@ do
     timers = {}
     local origInCombat = InCombatLockdown
     InCombatLockdown = function() return true end
-    fire("CHAT_MSG_ADDON", "MktAH", "Q:1:100", "GUILD", "Eve-Mirage")
-    fire("CHAT_MSG_ADDON", "MktAH", string.format("S:1:%d:2:%s:Dan", bgStamp + 100, bgHash), "GUILD", "Dan-Mirage")
+    fire("CHAT_MSG_ADDON", "MktAH", "Q:2:100", "GUILD", "Eve-Mirage")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("S:2:%d:2:%s:Dan", bgStamp + 100, bgHash), "GUILD", "Dan-Mirage")
     assert(not ns.AH.HasCachedSnapshot() and #timers == 0, "combat MktAH Q/S do zero DB work")
     InCombatLockdown = function() return false end
-    fire("CHAT_MSG_ADDON", "MktAH", string.format("S:1:%d:2:%s:Dan", bgStamp - 10, bgHash), "GUILD", "Dan-Mirage")
+    fire("CHAT_MSG_ADDON", "MktAH", string.format("S:2:%d:2:%s:Dan", ns.AH.KnownStamp() - 10, bgHash), "GUILD", "Dan-Mirage")
     assert(not ns.AH.HasCachedSnapshot(), "passive S checks KnownStamp in O(1) without reading DB")
     InCombatLockdown = origInCombat
 
@@ -1391,4 +1436,6 @@ do
     assert(mailBtn.shown, "re-enabling mailHelper restores Mail Recipe button")
 end
 
+assert(loadfile("tests/auction_ui.lua"))(ns)
+assert(loadfile("tests/sync_regression.lua"))(ns)
 print("smoke test passed")
