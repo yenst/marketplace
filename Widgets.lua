@@ -14,8 +14,7 @@ W.FOOTER_BAR_HEIGHT = 26
 
 local ICON_CROP = 0.07
 local CLOSE_ATLAS = "uitools-icon-close"
-local ARROW_ATLAS = "Azerite-PointingArrow"
-local ARROW_FALLBACK = "Interface\\Buttons\\Arrow-Down-Up"
+W.ICON_PATH = "Interface\\AddOns\\Marketplace\\Media\\Icons\\"
 local SCROLL_TRACK_WIDTH = 6
 local SCROLL_THUMB_WIDTH = 4
 local SCROLL_MIN_THUMB = 18
@@ -150,18 +149,16 @@ local function makeSolid(parent, layer, color, sublevel)
 end
 
 local function makeCloseGlyph(parent, size, restAlpha)
-    if hasAtlas(CLOSE_ATLAS) then
-        local glyph = parent:CreateTexture(nil, "OVERLAY")
+    local glyph = parent:CreateTexture(nil, "OVERLAY")
+    if Theme.skin and hasAtlas(CLOSE_ATLAS) then
         glyph:SetAtlas(CLOSE_ATLAS, false)
-        glyph:SetSize(size, size)
-        glyph:SetPoint("CENTER")
-        glyph:SetVertexColor(1, 1, 1, restAlpha)
-        return glyph, true
+    else
+        glyph:SetTexture(W.ICON_PATH .. "close.tga")
     end
-    local label = W.Text(parent, size, Theme.muted, "CENTER")
-    label:SetPoint("CENTER")
-    label:SetText("x")
-    return label, false
+    glyph:SetSize(size, size)
+    glyph:SetPoint("CENTER")
+    glyph:SetVertexColor(1, 1, 1, restAlpha)
+    return glyph
 end
 
 local function applyTextFont(fs, size, explicitFlags)
@@ -410,15 +407,9 @@ function W.DropdownButton(parent, label, width, onClick)
         button.border = W.Border(button, Theme.borderControl, "BORDER")
         button.hoverTex = makeSolid(button, "HIGHLIGHT", Theme.hoverWash)
         local arrow = button:CreateTexture(nil, "OVERLAY")
-        if hasAtlas(ARROW_ATLAS) then
-            arrow:SetAtlas(ARROW_ATLAS)
-            arrow:SetSize(14, 10)
-        else
-            arrow:SetTexture(ARROW_FALLBACK)
-            arrow:SetDesaturated(true)
-            arrow:SetVertexColor(1, 1, 1, 0.75)
-            arrow:SetSize(12, 12)
-        end
+        arrow:SetTexture(W.ICON_PATH .. "expand.tga")
+        arrow:SetVertexColor(1, 1, 1, 0.75)
+        arrow:SetSize(12, 12)
         arrow:SetPoint("RIGHT", -6, 0)
         button.arrow = arrow
     end
@@ -699,20 +690,12 @@ local function buildCloseButton(bar, frame)
     if S and S.CloseButton then
         S.CloseButton(close)
     else
-        local glyph, isTex = makeCloseGlyph(close, 12, 0.72)
+        local glyph = makeCloseGlyph(close, 12, 0.72)
         close:SetScript("OnEnter", function()
-            if isTex then
-                glyph:SetVertexColor(1, 1, 1, 1)
-            else
-                glyph:SetTextColor(1, 1, 1, 1)
-            end
+            glyph:SetVertexColor(1, 1, 1, 1)
         end)
         close:SetScript("OnLeave", function()
-            if isTex then
-                glyph:SetVertexColor(1, 1, 1, 0.72)
-            else
-                glyph:SetTextColor(unpack(Theme.muted))
-            end
+            glyph:SetVertexColor(1, 1, 1, 0.72)
         end)
     end
     close:SetScript("OnClick", function() frame:Hide() end)
@@ -820,22 +803,14 @@ function W.SearchBox(parent, width, placeholder, onChange)
     local clear = CreateFrame("Button", nil, box)
     clear:SetSize(16, 16)
     clear:SetPoint("RIGHT", -4, 0)
-    local glyph, isTex = makeCloseGlyph(clear, 10, 0.55)
+    local glyph = makeCloseGlyph(clear, 10, 0.55)
     clear.text = glyph
     clear:Hide()
     clear:SetScript("OnEnter", function()
-        if isTex then
-            glyph:SetVertexColor(1, 1, 1, 1)
-        else
-            glyph:SetTextColor(unpack(Theme.text))
-        end
+        glyph:SetVertexColor(1, 1, 1, 1)
     end)
     clear:SetScript("OnLeave", function()
-        if isTex then
-            glyph:SetVertexColor(1, 1, 1, 0.55)
-        else
-            glyph:SetTextColor(unpack(Theme.muted))
-        end
+        glyph:SetVertexColor(1, 1, 1, 0.55)
     end)
     clear:SetScript("OnClick", function()
         box:SetText("")

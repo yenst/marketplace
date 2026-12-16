@@ -32,6 +32,7 @@ function Frame:Show() self.shown = true; self:Fire("OnShow") end
 function Frame:Hide() self.shown = false end
 function Frame:SetShown(v) if v then self:Show() else self:Hide() end end
 function Frame:IsShown() return self.shown end
+function Frame:SetTexture(path) self.texture = path end
 function Frame:SetText(t) self.text = t end
 function Frame:GetText() return self.text end
 function Frame:GetPoint() return "CENTER", nil, "CENTER", 0, 0 end
@@ -1248,6 +1249,9 @@ do
     ns.GuildTab.Update()
     flush()
     assert(ns.guildTab.shown, "re-enabling guildTab restores Guild window tab")
+
+    local standaloneDrop = ns.W.DropdownButton(UIParent, "Pick", 120, function() end)
+    assert(standaloneDrop.arrow.texture == ns.W.ICON_PATH .. "expand.tga", "Standalone dropdown icon")
 
     -- EllesmereUI Skinning API integration: registering, live looks updates, and
     -- delegating widgets to the facade S.

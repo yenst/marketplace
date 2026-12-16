@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.24
+
+- Dropdowns, recipe category arrows, window close buttons and the search clear button now use bundled icons without EllesmereUI.
+
 ## 0.1.23
 
 **Guild auction prices require both players to update to 0.1.23 or later.** Complete a full Auctionator scan after updating to share fresh prices. Recipe sharing still works with older versions.

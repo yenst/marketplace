@@ -471,7 +471,14 @@ local function buildListRow(list, index)
     row.selectedBg = row:CreateTexture(nil, "BACKGROUND")
     row.selectedBg:SetAllPoints()
     row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
-    row.sign = W.Text(row, 13, Theme.accent)
+    row.textSign = Theme.skin ~= nil
+    if row.textSign then
+        row.sign = W.Text(row, 13, Theme.accent)
+    else
+        row.sign = row:CreateTexture(nil, "OVERLAY")
+        row.sign:SetSize(10, 10)
+        row.sign:SetVertexColor(unpack(Theme.accent))
+    end
     row.sign:SetPoint("LEFT", 7, 0)
     row.star = row:CreateTexture(nil, "ARTWORK")
     row.star:SetSize(13, 13)
@@ -1038,7 +1045,12 @@ end
 
 local function drawHeaderRow(row, item)
     row.band:Show()
-    row.sign:SetText(item.collapsed and "+" or "-")
+    if row.textSign then
+        row.sign:SetText(item.collapsed and "+" or "-")
+    else
+        row.sign:SetTexture(W.ICON_PATH .. (item.collapsed and "next.tga" or "expand.tga"))
+    end
+    row.sign:Show()
     row.star:SetShown(item.favorites)
     if item.favorites then
         row.star:ClearAllPoints()
@@ -1058,7 +1070,7 @@ local function drawRecipeRow(row, item)
     row.band:Hide()
     local meta = ns.Scanner.Meta(item.recipe.id) or {}
     local quality = meta.item and itemQuality(meta.item)
-    row.sign:SetText("")
+    row.sign:Hide()
     row.star:Hide()
     row.label:SetPoint("LEFT", 34, 0)
     row.label:SetText(Theme.QualityHex(quality or 1) .. item.name .. "|r")
@@ -1635,7 +1647,11 @@ Theme.OnChange(function()
     end
     for _, row in ipairs(frame.rows or {}) do
         row.selectedBg:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.16)
-        row.sign:SetTextColor(unpack(Theme.accent))
+        if row.textSign then
+            row.sign:SetTextColor(unpack(Theme.accent))
+        else
+            row.sign:SetVertexColor(unpack(Theme.accent))
+        end
     end
     if frame:IsShown() then
         Window.Refresh()
