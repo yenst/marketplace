@@ -13,8 +13,7 @@ local LIST_TOP = 132
 local LIST_HEADER_HEIGHT = 20
 local ROW_HEIGHT, ROWS = 22, 18
 local LIST_HEIGHT = LIST_HEADER_HEIGHT + ROWS * ROW_HEIGHT + 6
-local DETAIL_TOP = LIST_TOP + LIST_HEIGHT + 12
-local DETAIL_HEIGHT = 80
+local DETAIL_TOP = LIST_TOP + LIST_HEIGHT + 8
 local SEARCH_WIDTH = 284
 local DROPDOWN_WIDTH = 156
 local CRAFTABLE_WIDTH = 104
@@ -559,8 +558,7 @@ end
 local function buildDetail()
     local panel = W.Panel(root, "inset")
     panel:SetPoint("TOPLEFT", PAD, -DETAIL_TOP)
-    panel:SetPoint("TOPRIGHT", -PAD, -DETAIL_TOP)
-    panel:SetHeight(DETAIL_HEIGHT)
+    panel:SetPoint("BOTTOMRIGHT", -PAD, W.BROWSER_CONTENT_BOTTOM)
     root.detail = panel
 
     local tile = W.IconTile(panel, 44)
@@ -649,29 +647,14 @@ end
 local drawHeader, drawFooter, startBuild
 
 local function buildFooter()
-    local line = W.Line(root, Theme.hairline)
-    line:SetPoint("BOTTOMLEFT", 0, W.FOOTER_BAR_HEIGHT)
-    line:SetPoint("BOTTOMRIGHT", 0, W.FOOTER_BAR_HEIGHT)
-
-    root.footer = W.Text(root, 11, Theme.muted)
-    root.footer:SetPoint("BOTTOMLEFT", 12, 7)
-
-    root.syncButton = W.Button(root, "Refresh", 64, 18, function()
+    root.footer, root.syncButton, root.syncText = W.RefreshFooter(root, function()
         if model.built then
             drawHeader()
             drawFooter()
         end
         ns.AuctionSync.RequestNewer()
         AuctionTab.DrawSync()
-    end)
-    root.syncButton:SetPoint("BOTTOMRIGHT", -12, 4)
-    W.Tooltip(root.syncButton, function(tip)
-        tip:AddLine("Refresh")
-        tip:AddLine("Asks the guild for auction prices newer than the ones you have.", 1, 1, 1, true)
-    end)
-
-    root.syncText = W.Text(root, 11, Theme.muted, "RIGHT")
-    root.syncText:SetPoint("RIGHT", root.syncButton, "LEFT", -8, 0)
+    end, "Asks the guild for auction prices newer than the ones you have.")
 end
 
 local function onTabUpdate(_, elapsed)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.25
+
+- Marketplace now follows DaylightUI’s font, colors and window controls. Search fields wait for a click before taking keyboard focus.
+- The Refresh button has more space around it in the Professions, Auction House and Guild footers. The window size and Mail view stay the same.
+
 ## 0.1.24
 
 - Dropdowns, recipe category arrows, window close buttons and the search clear button now use bundled icons without EllesmereUI.

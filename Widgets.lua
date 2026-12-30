@@ -1,9 +1,7 @@
 local _, ns = ...
 
--- Reusable flat UI primitives built in the style of EllesmereUI: plain frames
--- with pixel-perfect 4-strip borders (no BackdropTemplate nine-slice blur),
--- neutral dark surfaces, and automatic delegation to EllesmereUI's Skinning
--- API when loaded.
+-- Shared controls for the bundled flat look and optional DaylightUI or
+-- EllesmereUI skins. Preserve icons and selection marks across repaints.
 local Theme = ns.Theme
 local W = {}
 ns.W = W
@@ -11,6 +9,12 @@ ns.W = W
 W.FLAT = "Interface\\Buttons\\WHITE8X8"
 W.TITLE_BAR_HEIGHT = 25
 W.FOOTER_BAR_HEIGHT = 26
+
+local REFRESH_WIDTH, REFRESH_HEIGHT = 76, 22
+local FOOTER_PAD_X, FOOTER_PAD_Y = 14, 6
+local STATUS_GAP = 12
+W.REFRESH_FOOTER_HEIGHT = REFRESH_HEIGHT + 2 * FOOTER_PAD_Y
+W.BROWSER_CONTENT_BOTTOM = W.REFRESH_FOOTER_HEIGHT + FOOTER_PAD_Y
 
 local ICON_CROP = 0.07
 local CLOSE_ATLAS = "uitools-icon-close"
@@ -130,11 +134,11 @@ local function setBorderColor(target, r, g, b, a)
         r, g, b, a = r[1], r[2], r[3], r[4]
     end
     a = a or 1
-    if target.border and target.border.SetColor then
+    if type(target.border) == "table" and target.border.SetColor then
         target.border:SetColor(r, g, b, a)
         return
     end
-    local eui = _G.EllesmereUI
+    local eui = not Theme.daylight and _G.EllesmereUI
     local pp = eui and (eui.PanelPP or eui.PP)
     if pp and pp.SetBorderColor then
         pp.SetBorderColor(target, r, g, b, a)
@@ -163,8 +167,8 @@ end
 
 local function applyTextFont(fs, size, explicitFlags)
     local flags = explicitFlags ~= nil and explicitFlags or (Theme.fontFlags or "")
-    local useShadow = flags == "" and Theme.fontShadow ~= false
-    local eui = _G.EllesmereUI
+    local useShadow = (flags == "" or Theme.daylight ~= nil) and Theme.fontShadow ~= false
+    local eui = not Theme.daylight and _G.EllesmereUI
     if eui and type(eui.PrimeFontShadow) == "function" then
         pcall(eui.PrimeFontShadow, fs, useShadow)
     end
@@ -300,7 +304,7 @@ end
 
 local function paintButton(button)
     local S = Theme.skin
-    if S and button._euiSkinned then
+    if S and button._skinned then
         button.text:SetTextColor(unpack(button.selected and Theme.accent or Theme.text))
         if button.selBar then
             button.selBar:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.9)
@@ -324,7 +328,7 @@ function W.Button(parent, label, width, height, onClick, opts)
     local S = Theme.skin
     if S then
         S.Button(button)
-        button._euiSkinned = true
+        button._skinned = true
         -- Selection underline sits on a child frame so EUI's Restrip ignores it.
         local overlay = CreateFrame("Frame", nil, button)
         overlay:SetAllPoints()
@@ -393,14 +397,42 @@ function W.Button(parent, label, width, height, onClick, opts)
     return button
 end
 
--- Flat dropdown trigger button with EUI's pointing arrow.
+-- All three browser tabs share a baseline. Each tab owns its sync state.
+function W.RefreshFooter(parent, onClick, help)
+    local line = W.Line(parent)
+    line:SetPoint("BOTTOMLEFT", 0, W.REFRESH_FOOTER_HEIGHT)
+    line:SetPoint("BOTTOMRIGHT", 0, W.REFRESH_FOOTER_HEIGHT)
+
+    local summary = W.Text(parent, 11, Theme.muted)
+    summary:SetPoint("LEFT", parent, "BOTTOMLEFT", FOOTER_PAD_X, W.REFRESH_FOOTER_HEIGHT / 2)
+
+    local button = W.Button(parent, "Refresh", REFRESH_WIDTH, REFRESH_HEIGHT, onClick)
+    button:SetPoint("BOTTOMRIGHT", -FOOTER_PAD_X, FOOTER_PAD_Y)
+    W.Tooltip(button, function(tip)
+        tip:AddLine("Refresh")
+        tip:AddLine(help, 1, 1, 1, true)
+    end)
+
+    local status = W.Text(parent, 11, Theme.muted, "RIGHT")
+    status:SetPoint("RIGHT", button, "LEFT", -STATUS_GAP, 0)
+    return summary, button, status
+end
+
+-- Flat dropdown trigger with the active skin's arrow.
 function W.DropdownButton(parent, label, width, onClick)
     local button = CreateFrame("Button", nil, parent)
     button.disabled = false
     button:SetSize(width, 24)
 
+    button.text = W.Text(button, 12, Theme.text, "LEFT")
+    button.text:SetPoint("LEFT", 10, 0)
+    button.text:SetPoint("RIGHT", -22, 0)
+    button.text:SetText(label)
+
     local S = Theme.skin
     if S and S.Dropdown then
+        -- Daylight detects label-less controls as centered, icon-only arrows.
+        if Theme.daylight then button.Text = button.text end
         S.Dropdown(button)
     else
         button.bg = makeSolid(button, "BACKGROUND", Theme.bgRaised)
@@ -413,11 +445,6 @@ function W.DropdownButton(parent, label, width, onClick)
         arrow:SetPoint("RIGHT", -6, 0)
         button.arrow = arrow
     end
-
-    button.text = W.Text(button, 12, Theme.text, "LEFT")
-    button.text:SetPoint("LEFT", 10, 0)
-    button.text:SetPoint("RIGHT", -22, 0)
-    button.text:SetText(label)
 
     button:SetScript("OnClick", function(self, ...)
         if not self.disabled then
@@ -451,7 +478,7 @@ function W.IconButton(parent, size, texture, fallback, tooltip, onClick)
     local S = Theme.skin
     if S then
         S.Button(button, { "icon" })
-        button._euiSkinned = true
+        button._skinned = true
     else
         button.bg = makeSolid(button, "BACKGROUND", Theme.bgRaised)
         button.border = W.Border(button, Theme.borderControl, "BORDER")
@@ -483,7 +510,7 @@ function W.IconButton(parent, size, texture, fallback, tooltip, onClick)
         selBar:SetShown(self.selected)
         selWash:SetColorTexture(Theme.accent[1], Theme.accent[2], Theme.accent[3], 0.10)
         selWash:SetShown(self.selected)
-        if not self._euiSkinned and self.border then
+        if not self._skinned and self.border then
             self.border:SetColor(unpack(self.selected and Theme.accent or (self.hover and Theme.muted or Theme.borderControl)))
         end
     end
@@ -702,9 +729,9 @@ local function buildCloseButton(bar, frame)
     return close
 end
 
--- Movable dialog with a 25px title strip, 26px footer strip, and close button;
--- closes on Escape. Delegates shell art & border to EllesmereUI when loaded.
-function W.Window(globalName, width, height, title, onMove)
+-- The mail popup keeps its compact text-only footer.
+function W.Window(globalName, width, height, title, onMove, footerHeight)
+    footerHeight = footerHeight or W.FOOTER_BAR_HEIGHT
     local frame = CreateFrame("Frame", globalName, UIParent)
     frame:SetSize(width, height)
     frame:SetPoint("CENTER")
@@ -718,7 +745,7 @@ function W.Window(globalName, width, height, title, onMove)
 
     local S = Theme.skin
     if S and S.Shell then
-        S.Shell(frame, { bottomBar = W.FOOTER_BAR_HEIGHT })
+        S.Shell(frame, { bottomBar = footerHeight })
     else
         makeSolid(frame, "BACKGROUND", Theme.bg, -8)
         local topStrip = frame:CreateTexture(nil, "BACKGROUND", nil, -5)
@@ -730,7 +757,7 @@ function W.Window(globalName, width, height, title, onMove)
         botStrip:SetColorTexture(unpack(Theme.barBg))
         botStrip:SetPoint("BOTTOMLEFT")
         botStrip:SetPoint("BOTTOMRIGHT")
-        botStrip:SetHeight(W.FOOTER_BAR_HEIGHT)
+        botStrip:SetHeight(footerHeight)
         frame.border = W.Border(frame, Theme.border, "OVERLAY", 6)
     end
 
@@ -783,17 +810,22 @@ end
 -- on every edit. Escape or Enter drops focus.
 function W.SearchBox(parent, width, placeholder, onChange)
     local box = CreateFrame("EditBox", nil, parent)
+    -- Daylight caches the current font height, which starts at zero on bare
+    -- edit boxes. The search field should only take focus on a click.
+    box:SetAutoFocus(false)
+    W.SetFont(box, 12)
     box:SetSize(width, 24)
+    -- Daylight measures the inset when it draws the focus border.
+    box:SetTextInsets(8, 22, 0, 0)
     local S = Theme.skin
     if S and S.EditBox then
         S.EditBox(box)
+        -- The kit now reapplies the scaled font on every Daylight style change.
+        if Theme.daylight then trackedFonts[box] = nil end
     else
         makeSolid(box, "BACKGROUND", Theme.input)
         box.border = W.Border(box, Theme.border, "BORDER")
     end
-    box:SetAutoFocus(false)
-    box:SetTextInsets(8, 22, 0, 0)
-    W.SetFont(box, 12)
     box:SetTextColor(unpack(Theme.text))
 
     local hint = W.Text(box, 12, Theme.muted)
@@ -826,7 +858,7 @@ function W.SearchBox(parent, width, placeholder, onChange)
     end)
     box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
-    box:SetScript("OnEditFocusGained", function(self) setBorderColor(self, Theme.accent) end)
-    box:SetScript("OnEditFocusLost", function(self) setBorderColor(self, Theme.border) end)
+    box:HookScript("OnEditFocusGained", function(self) setBorderColor(self, Theme.accent) end)
+    box:HookScript("OnEditFocusLost", function(self) setBorderColor(self, Theme.border) end)
     return box
 end

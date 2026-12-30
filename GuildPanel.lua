@@ -12,7 +12,7 @@ local PAD = 14
 local HEADER_TOP = -40
 local CONTROLS_TOP = -68
 local LIST_TOP = -98
-local BOTTOM_PAD = 36
+local BOTTOM_PAD = W.BROWSER_CONTENT_BOTTOM
 local ROSTER_WIDTH = 456
 local COLUMN_GAP = 12
 local SETTINGS_LEFT = PAD + ROSTER_WIDTH + COLUMN_GAP
@@ -122,23 +122,12 @@ local function buildHeader()
 end
 
 local function buildFooter()
-    root.footer = W.Text(root, 11, Theme.muted)
-    root.footer:SetPoint("BOTTOMLEFT", 12, 7)
-
-    root.refresh = W.Button(root, "Refresh", 64, 18, function()
+    root.footer, root.refresh, root.syncText = W.RefreshFooter(root, function()
         ns.Sync.RequestLatest()
         if callbacks and callbacks.onSyncUpdate then
             callbacks.onSyncUpdate()
         end
-    end)
-    root.refresh:SetPoint("BOTTOMRIGHT", -12, 4)
-    W.Tooltip(root.refresh, function(tip)
-        tip:AddLine("Refresh")
-        tip:AddLine("Checks the guild for online Marketplace users and newer recipes.", 1, 1, 1, true)
-    end)
-
-    root.syncText = W.Text(root, 11, Theme.muted, "RIGHT")
-    root.syncText:SetPoint("RIGHT", root.refresh, "LEFT", -8, 0)
+    end, "Checks the guild for online Marketplace users and newer recipes.")
 end
 
 -- Left column: Guild addon roster -------------------------------------------

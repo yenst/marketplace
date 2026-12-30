@@ -23,4 +23,7 @@ manual-changelog:
   filename: CHANGELOG.md
   markup-type: markdown
 
+optional-dependencies:
+  - daylightui
+
 enable-nolib-creation: no

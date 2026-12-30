@@ -9,6 +9,8 @@ Find who can craft it. A profession browser for WoW Forever.
 
 Slash command: `/marketplace` (or `/mkt`).
 
+Marketplace follows DaylightUI’s font, colors and window skins when enabled. It also supports EllesmereUI and has a standalone dark theme. If both UI addons are active, DaylightUI takes precedence.
+
 ## Guild price sync
 
 Both players need a version of Marketplace that supports auction protocol 2. Recipe sharing still works with older clients. After updating, complete an Auctionator scan to make a new snapshot available to your guild.

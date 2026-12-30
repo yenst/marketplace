@@ -11,7 +11,7 @@ local function newFrame(kind)
 end
 local returns = {
     GetWidth = 500, GetHeight = 300, GetVerticalScroll = 0, GetVerticalScrollRange = 100,
-    GetFont = "Fonts\\FRIZQT__.TTF", NumLines = 0,
+    NumLines = 0,
 }
 Frame.__index = function(_, key)
     if returns[key] ~= nil then
@@ -19,6 +19,13 @@ Frame.__index = function(_, key)
     end
     return rawget(Frame, key) or function() end
 end
+function Frame:SetFont(font, height) self.font, self.fontHeight = font, height end
+function Frame:GetFont()
+    return rawget(self, "font") or "Fonts\\FRIZQT__.TTF", rawget(self, "fontHeight") or 0
+end
+function Frame:SetAutoFocus(enabled) self.autoFocus = enabled end
+function Frame:SetSize(width, height) self.layoutWidth, self.layoutHeight = width, height end
+function Frame:SetPoint(...) self.lastAnchor = { ... } end
 function Frame:SetScript(name, fn) self.scripts[name] = fn end
 function Frame:HookScript(name, fn)
     local old = self.scripts[name]
@@ -507,6 +514,21 @@ CLASS_ICON_TCOORDS = { PALADIN = { 0.5, 0.75, 0.5, 0.75 }, WARRIOR = { 0, 0.25, 
 local win = _G.MarketplaceWindow
 SlashCmdList.MARKETPLACE("")
 assert(win.shown, "window opens")
+do
+    local function checkFooter(tab, button)
+        local corner, x, y = unpack(button.lastAnchor)
+        assert(button.layoutWidth >= 76 and button.layoutHeight >= 22, "Refresh has room around the label")
+        assert(corner == "BOTTOMRIGHT" and x == -14, "Refresh aligns with the content edge")
+        assert(y >= 6 and button.layoutHeight + 2 * y == ns.W.REFRESH_FOOTER_HEIGHT, "Refresh is centered vertically")
+        local side, relative, edge, gap, dy = unpack(tab.syncText.lastAnchor)
+        assert(side == "RIGHT" and relative == button and edge == "LEFT" and gap <= -12 and dy == 0,
+            "The status leaves space to the left of Refresh")
+    end
+    checkFooter(win, win.refresh)
+    checkFooter(win.ah, win.ah.syncButton)
+    checkFooter(win.guild, win.guild.refresh)
+    assert(win.layoutWidth == 760 and win.layoutHeight == 680, "The browser footprint stays fixed")
+end
 local function visibleRows()
     local list = {}
     for _, row in ipairs(win.rows) do
@@ -1442,4 +1464,94 @@ end
 
 assert(loadfile("tests/auction_ui.lua"))(ns)
 assert(loadfile("tests/sync_regression.lua"))(ns)
+-- Load a separate UI with both optional addons present. Daylight can register
+-- its skin before or after this addon, but must never double-dress a control.
+do
+    local addon = "Marketplace"
+    local oldEUI, oldDUI = _G.EllesmereUI, _G.DaylightUI
+    local events, calls, view = {}, {}, {}
+    local accent, font = 0.6, "DaylightFont"
+    local skin
+    function view.RegisterSkin(name, fn)
+        assert(name == addon and skin == nil)
+        skin = fn
+        return true
+    end
+    _G.DaylightUI = { API = {
+        major = 1,
+        For = function(name) assert(name == addon); return view end,
+        On = function(key, fn, name)
+            assert(name == addon and not events[key], "Duplicate Daylight listener")
+            events[key] = fn
+        end,
+        Font = function() return font end,
+        Accent = function() return accent, 0.7, 0.8 end,
+        GetSetting = function(scope, key)
+            assert(scope == "general")
+            if key == "textOutline" then return "OUTLINE" end
+            return false
+        end,
+        Colors = function() return { TEXT = {0.91, 0.9, 0.89}, LABEL = {0.75, 0.65, 0.55} } end,
+        CardColors = function() return { card = {0.10, 0.11, 0.12}, line = {1, 1, 1, 0.07} } end,
+        Skin = function(frame, opts)
+            assert(opts.window)
+            calls[frame] = (calls[frame] or 0) + 1
+        end,
+    } }
+    _G.EllesmereUI = { RegisterSkin = function() error("Two skins registered") end }
+    local ui = setmetatable({}, { __index = ns })
+    assert(loadfile("Theme.lua"))(addon, ui)
+    assert(loadfile("Widgets.lua"))(addon, ui)
+    events.Login()
+    ui.Theme.Load()
+    assert(ui.Theme.font == font and ui.Theme.fontFlags == "OUTLINE" and not ui.Theme.fontShadow)
+    assert(ui.Theme.accent[1] == accent and ui.Theme.text[4] == 1 and ui.Theme.muted[3] == 0.55)
+    assert(ui.Theme.bgRaised[3] == 0.12 and ui.Theme.hairline[4] == 0.07)
+    assert(ui.Theme.skin == nil, "Do not style controls before the Daylight skin is enabled")
+    skin({
+        Button = function(_, host)
+            assert(host == nil, "Ellesmere icon keys leaked to Daylight")
+            calls.buttons = (calls.buttons or 0) + 1
+        end,
+        Inset = function() calls.inset = true end,
+        Panel = function() calls.panel = true end,
+        Close = function() calls.close = true end,
+        Dropdown = function(control) calls.label = control.Text:GetText() end,
+        EditBox = function(edit)
+            local _, height = edit:GetFont()
+            assert(height > 0, "Daylight cannot skin an edit box with zero font height")
+            edit:SetFont("DaylightScaled", height * 1.2)
+            assert(edit.autoFocus == false, "Search must wait for a click before accepting input")
+            edit:HookScript("OnEditFocusGained", function() calls.focus = true end)
+        end,
+        Check = function() calls.check = true end,
+    })
+    local win = ui.W.Window(addon .. "DaylightTest", 300, 180, "Test")
+    local area = ui.W.Panel(win, "inset")
+    ui.W.Panel(area, "raised")
+    local button = ui.W.Button(area, "Go", 75, 22, function() calls.clicked = true end)
+    button:Fire("OnClick")
+    assert(calls.clicked and calls.close and calls.inset and calls.panel)
+    assert(calls[win] == 1)
+    win:Fire("OnSizeChanged")
+    assert(calls[win] == 2, "Window shell follows resizing")
+    ui.W.DropdownButton(area, "Pick", 90, function() end)
+    assert(calls.label == "Pick", "Daylight sees a text dropdown")
+    ui.W.IconButton(area, 24, "bag", "B", nil, function() end)
+    local box = ui.W.SearchBox(area, 120, "Find", function() end)
+    box:Fire("OnEditFocusGained")
+    assert(calls.buttons == 2 and calls.focus)
+    font, accent = "SecondFont", 0.25
+    events.StyleChanged()
+    assert(box:GetFont() == "DaylightScaled", "Daylight retains the scaled edit font on repaint")
+    assert(ui.Theme.font == font and win.title:GetText():find("|cff40b3cc", 1, true))
+    _G.DaylightUI.API.major = 2
+    _G.EllesmereUI = nil
+    local fallback = {}
+    assert(loadfile("Theme.lua"))(addon, fallback)
+    fallback.Theme.Load()
+    assert(not fallback.Theme.daylight and not fallback.Theme.skin, "Unsupported API keeps standalone UI")
+    _G.EllesmereUI, _G.DaylightUI = oldEUI, oldDUI
+end
+
 print("smoke test passed")

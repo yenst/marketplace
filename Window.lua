@@ -17,6 +17,7 @@ local LIST_HEADER_HEIGHT = 20
 local ROW_HEIGHT, ROWS = 20, 11
 local LIST_HEIGHT = LIST_HEADER_HEIGHT + ROWS * ROW_HEIGHT + 6
 local DETAIL_TOP = LIST_TOP + LIST_HEIGHT + 12
+local DETAIL_HEIGHT = HEIGHT - DETAIL_TOP - W.BROWSER_CONTENT_BOTTOM
 local CRAFTER_HEIGHT, CRAFTER_ROWS = 30, 4
 local SOURCE_TOP = 18 + CRAFTER_ROWS * CRAFTER_HEIGHT + 10
 local REAGENT_SLOTS, REAGENT_ROW = 8, 38
@@ -838,7 +839,7 @@ end
 local function buildDetail()
     local left = CreateFrame("Frame", nil, frame.browse)
     left:SetPoint("TOPLEFT", PAD, -DETAIL_TOP)
-    left:SetSize(420, HEIGHT - DETAIL_TOP - 40)
+    left:SetSize(420, DETAIL_HEIGHT)
     frame.detail = left
 
     local tile = buildDetailHeader(left)
@@ -854,7 +855,7 @@ local function buildDetail()
     local right = CreateFrame("Frame", nil, frame.browse)
     right:SetPoint("TOPLEFT", left, "TOPRIGHT", 26, 0)
     right:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, -DETAIL_TOP)
-    right:SetHeight(HEIGHT - DETAIL_TOP - 40)
+    right:SetHeight(DETAIL_HEIGHT)
     frame.right = right
 
     buildCrafters(right)
@@ -862,23 +863,10 @@ local function buildDetail()
 end
 
 local function buildFooter()
-    local line = W.Line(frame.browse, Theme.hairline)
-    line:SetPoint("BOTTOMLEFT", 0, W.FOOTER_BAR_HEIGHT)
-    line:SetPoint("BOTTOMRIGHT", 0, W.FOOTER_BAR_HEIGHT)
-    frame.footer = W.Text(frame.browse, 11, Theme.muted)
-    frame.footer:SetPoint("BOTTOMLEFT", 12, 7)
-    -- Compares with the guild now; how it went is written next to it.
-    frame.refresh = W.Button(frame.browse, "Refresh", 64, 18, function()
+    frame.footer, frame.refresh, frame.syncText = W.RefreshFooter(frame.browse, function()
         ns.Sync.RequestLatest()
         Window.DrawSync()
-    end)
-    frame.refresh:SetPoint("BOTTOMRIGHT", -12, 4)
-    W.Tooltip(frame.refresh, function(tip)
-        tip:AddLine("Refresh")
-        tip:AddLine("Asks the guild for recipes newer than the ones you have. What you already have isn't sent again.", 1, 1, 1, true)
-    end)
-    frame.syncText = W.Text(frame.browse, 11, Theme.muted, "RIGHT")
-    frame.syncText:SetPoint("RIGHT", frame.refresh, "LEFT", -8, 0)
+    end, "Asks the guild for recipes newer than the ones you have. What you already have isn't sent again.")
 end
 
 local function selectRecipeFromAH(recipeID)
@@ -945,7 +933,7 @@ local function build()
         if ns.db and ns.db.settings then
             ns.db.settings.windowPos = { point, relPoint, math.floor(x + 0.5), math.floor(y + 0.5) }
         end
-    end)
+    end, W.REFRESH_FOOTER_HEIGHT)
     local pos = ns.db and ns.db.settings and ns.db.settings.windowPos
     if type(pos) == "table" and pos[1] and pos[2] and pos[3] and pos[4] then
         frame:ClearAllPoints()
