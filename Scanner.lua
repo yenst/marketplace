@@ -66,12 +66,8 @@ local function collectRecipe(T, profession, meta, id)
     end
 end
 
--- Pure scan: returns the profession record and recipe metadata, or nil when
--- the window isn't showing this character's own, ready profession.
---   profession = { id, name, skill, maxSkill, recipes = { [recipeID] = categoryID },
---                  categories = { [categoryID] = { name, parent } } }
---   meta       = { [recipeID] = { name, icon, item, prof, cat, reagents } }
-function Scanner.Collect(T)
+-- Returns the client's base profession info only for a ready, local trade.
+function Scanner.ActiveProfession(T)
     if type(T) ~= "table" or not T.IsTradeSkillReady or not T.IsTradeSkillReady() then
         return nil
     end
@@ -83,6 +79,17 @@ function Scanner.Collect(T)
     if not base or not base.professionID or base.professionID == 0 then
         return nil
     end
+    return base
+end
+
+-- Pure scan: returns the profession record and recipe metadata, or nil when
+-- the window isn't showing this character's own, ready profession.
+--   profession = { id, name, skill, maxSkill, recipes = { [recipeID] = categoryID },
+--                  categories = { [categoryID] = { name, parent } } }
+--   meta       = { [recipeID] = { name, icon, item, prof, cat, reagents } }
+function Scanner.Collect(T)
+    local base = Scanner.ActiveProfession(T)
+    if not base then return nil end
     local profession = {
         id = base.professionID,
         name = base.professionName,
@@ -368,6 +375,7 @@ function runQuietScan(full, confirmedEmpty)
     if not Scanner.QuietRun(full, confirmedEmpty) then
         return
     end
+    ns.Cooldowns.Update(nil, true)
     if ns.db.settings.debug then
         ns.Print("updated professions without the profession window")
     end
@@ -414,6 +422,7 @@ function Scanner.Queue()
         local profession, meta = Scanner.Collect(C_TradeSkillUI)
         local stored = Scanner.Store(ns.char, profession, meta, ns.Now())
         if stored then
+            ns.Cooldowns.Update(stored)
             if ns.db.settings.debug then
                 ns.Print(string.format("scanned %s: %d recipes", stored.name, Scanner.Count(stored)))
             end

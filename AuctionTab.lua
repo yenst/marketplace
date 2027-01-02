@@ -168,22 +168,9 @@ local function isFavorite(itemID)
     return favs and favs[itemID] == true or false
 end
 
-local function setStar(tex, on, offAlpha)
-    if C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("auctionhouse-icon-favorite") then
-        tex:SetAtlas(on and "auctionhouse-icon-favorite" or "auctionhouse-icon-favorite-off")
-        tex:SetDesaturated(false)
-        tex:SetAlpha(on and 1 or (offAlpha or 0.5))
-    else
-        tex:SetTexture("Interface\\Common\\ReputationStar")
-        tex:SetTexCoord(0, 0.5, 0, 0.5)
-        tex:SetDesaturated(not on)
-        tex:SetAlpha(on and 1 or (offAlpha or 0.35))
-    end
-end
-
 local function paintRowStar(row, hovered)
     local fav = row.entry and isFavorite(row.entry.id) or false
-    setStar(row.star, fav, hovered and 0.65 or 0.25)
+    W.SetStar(row.star, fav, hovered and 0.65 or 0.25)
     row.star:SetShown(fav or hovered)
 end
 
@@ -1066,7 +1053,7 @@ function AuctionTab.DrawDetail()
     if not has then
         return
     end
-    setStar(root.favorite.star, isFavorite(e.id))
+    W.SetStar(root.favorite.star, isFavorite(e.id))
     root.detailIcon:SetTexture(e.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
     root.detailTile:SetQuality(e.quality)
     local name = e.name or ("Item #" .. e.id)

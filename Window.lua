@@ -13,6 +13,7 @@ ns.Window = Window
 local WIDTH, HEIGHT = 760, 680
 local PAD = 14
 local LIST_TOP = 132
+local LIST_GAP = 10
 local LIST_HEADER_HEIGHT = 20
 local ROW_HEIGHT, ROWS = 20, 11
 local LIST_HEIGHT = LIST_HEADER_HEIGHT + ROWS * ROW_HEIGHT + 6
@@ -230,21 +231,6 @@ end
 
 -- Favourites ---------------------------------------------------------------
 
--- The client's favourite star when it has the atlas (as in the auction
--- house), else the reputation star.
-local function setStar(tex, on)
-    if C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("auctionhouse-icon-favorite") then
-        tex:SetAtlas(on and "auctionhouse-icon-favorite" or "auctionhouse-icon-favorite-off")
-        tex:SetDesaturated(false)
-        tex:SetAlpha(on and 1 or 0.5)
-    else
-        tex:SetTexture("Interface\\Common\\ReputationStar")
-        tex:SetTexCoord(0, 0.5, 0, 0.5)
-        tex:SetDesaturated(not on)
-        tex:SetAlpha(on and 1 or 0.35)
-    end
-end
-
 function Window.ToggleFavorite(recipeID)
     local favorites = ns.db.favorites
     favorites[recipeID] = not favorites[recipeID] or nil
@@ -423,6 +409,7 @@ local function buildFilters()
     end)
     online:SetWidth(ONLINE_WIDTH)
     online:SetPoint("LEFT", frame.sort, "RIGHT", 14, 0)
+    frame.online = online
 end
 
 local function onListRowClick(self, button)
@@ -486,9 +473,9 @@ local function buildListRow(list, index)
     row.star:Hide()
     row.label = W.Text(row, 12)
     row.label:SetPoint("LEFT", 22, 0)
-    row.label:SetPoint("RIGHT", -150, 0)
     row.count = W.Text(row, 11, Theme.muted, "RIGHT")
     row.count:SetPoint("RIGHT", -8, 0)
+    row.label:SetPoint("RIGHT", row.count, "LEFT", -8, 0)
     row.dot = row:CreateTexture(nil, "ARTWORK")
     row.dot:SetSize(6, 6)
     row.dot:SetPoint("LEFT", 20, 0)
@@ -578,14 +565,17 @@ local function buildList()
     frame.listScroll:SetPoint("BOTTOMRIGHT", -3, 3)
 
     frame.empty = W.Text(list, 12, Theme.muted, "CENTER")
-    frame.empty:SetPoint("CENTER", 0, -LIST_HEADER_HEIGHT / 2)
-    frame.empty:SetWidth(520)
+    frame.empty:SetPoint("LEFT", PAD, -LIST_HEADER_HEIGHT / 2)
+    frame.empty:SetPoint("RIGHT", -PAD, -LIST_HEADER_HEIGHT / 2)
     frame.empty:SetWordWrap(true)
 
     frame.rows = {}
     for i = 1, ROWS do
         frame.rows[i] = buildListRow(list, i)
     end
+    frame.cooldowns = ns.CooldownPanel.Build(frame, LIST_HEIGHT)
+    frame.cooldowns.header:SetPoint("TOPRIGHT", -PAD, -40)
+    frame.cooldowns.list:SetPoint("TOPRIGHT", -PAD, -LIST_TOP)
 end
 
 local function buildDetailHeader(left)
@@ -866,10 +856,10 @@ local function buildFooter()
     frame.footer, frame.refresh, frame.syncText = W.RefreshFooter(frame.browse, function()
         ns.Sync.RequestLatest()
         Window.DrawSync()
-    end, "Asks the guild for recipes newer than the ones you have. What you already have isn't sent again.")
+    end, "Asks the guild for updated recipes and current craft cooldowns.")
 end
 
-local function selectRecipeFromAH(recipeID)
+local function selectRecipe(recipeID)
     state.view = "professions"
     state.prof = "all"
     state.query = ""
@@ -882,6 +872,36 @@ local function selectRecipeFromAH(recipeID)
         frame.search:SetText("")
     end
     Window.Refresh()
+end
+
+local function showCooldownRecipe(id)
+    if frame and frame:IsShown() and state.view == "professions" and state.prof == "all" then
+        state.selected, state.crafterOffset = id, 0
+        Window.DrawList()
+        Window.DrawDetail()
+        return
+    end
+    Window.Show()
+    selectRecipe(id)
+end
+
+-- entry = a Cooldowns.List row with { cd, name, crafter }. A timer can
+-- precede its recipe copy or belong to an item with no recipe page.
+function Window.UseCooldown(entry)
+    local cd, crafter = entry.cd, entry.crafter
+    local recipe = ns.Cooldowns.IsRecipe(cd)
+    local printTimer = IsShiftKeyDown and IsShiftKeyDown()
+    if not printTimer and not crafter.mine and Data.IsOnline(crafter.state) then
+        local link
+        if recipe then link = recipeLink(cd.id) end
+        whisper(crafter.name, link)
+        return
+    end
+    if not printTimer and recipe and Window.Model().recipes[cd.id] then
+        showCooldownRecipe(cd.id)
+        return
+    end
+    ns.Print(entry.name .. " (" .. crafter.name .. ") · " .. ns.Cooldowns.TimeText(cd.readyAt - ns.Now()))
 end
 
 local function selectMemberFromGuild(memberKey)
@@ -952,7 +972,7 @@ local function build()
     buildDetail()
     buildFooter()
     frame.ah = ns.AuctionTab.Build(frame, {
-        onSelectRecipe = selectRecipeFromAH,
+        onSelectRecipe = selectRecipe,
         onModifiedItemClick = modifiedItemClick,
     })
     frame.guild = ns.GuildPanel.Build(frame, {
@@ -1043,7 +1063,7 @@ local function drawHeaderRow(row, item)
     if item.favorites then
         row.star:ClearAllPoints()
         row.star:SetPoint("LEFT", 20, 0)
-        setStar(row.star, true)
+        W.SetStar(row.star, true)
     end
     row.label:SetPoint("LEFT", item.favorites and 38 or 22, 0)
     row.label:SetText(item.label)
@@ -1350,7 +1370,7 @@ function Window.DrawDetail()
     local quality = meta.item and itemQuality(meta.item)
     frame.selIcon:SetTexture((meta.item and itemIcon(meta.item)) or meta.icon)
     frame.selTile:SetQuality(quality)
-    setStar(frame.favorite.star, ns.db.favorites[recipe.id] == true)
+    W.SetStar(frame.favorite.star, ns.db.favorites[recipe.id] == true)
     frame.selName:SetText(Theme.QualityHex(quality or 1) .. (meta.name or ("Recipe " .. recipe.id)) .. "|r")
     frame.selSub:SetText(recipe.profName .. (recipe.catName ~= "Other" and (" · " .. recipe.catName) or ""))
     drawReagents(recipe, meta)
@@ -1485,8 +1505,17 @@ local function ensureSelection()
     end
 end
 
+local function layoutLists()
+    local expanded = ns.CooldownPanel.Layout(state)
+    local right = PAD
+    if expanded then right = right + ns.CooldownPanel.WIDTH + LIST_GAP end
+    frame.list:SetPoint("TOPRIGHT", -right, -LIST_TOP)
+    ns.CooldownPanel.Refresh(model.guildCtx)
+end
+
 function Window.Refresh()
     if not frame or not frame:IsShown() then
+        ns.CooldownPanel.Refresh()
         return
     end
     ns.BrowserData.Gather(model)
@@ -1494,6 +1523,7 @@ function Window.Refresh()
     local isAH = state.view == "ah"
     local isGuild = state.view == "guild"
     frame.browse:SetShown(not isAH and not isGuild)
+    layoutLists()
     if frame.ah then
         frame.ah:SetShown(isAH)
     end
@@ -1516,6 +1546,7 @@ function Window.Refresh()
         end
     end
     frame.member:SetLabel(state.memberName or (state.member or "All members"))
+    frame.online:Update()
     local sortInfo = Data.SortInfo(state.sort) or Data.SORTS[1]
     frame.sort:SetLabel(sortInfo.buttonLabel)
     model.items, model.count = Data.List(model.recipes, state, function(id) return ns.Scanner.Meta(id) end, itemName)
@@ -1597,6 +1628,7 @@ end
 function Window.ResetPosition()
     if ns.db and ns.db.settings then
         ns.db.settings.windowPos = nil
+        ns.CooldownPanel.ResetPosition()
     end
     if frame then
         frame:ClearAllPoints()

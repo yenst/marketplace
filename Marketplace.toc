@@ -19,6 +19,9 @@ RecipeCodec.lua
 Sync.lua
 Data.lua
 Catalog.lua
+Cooldowns.lua
+CooldownSync.lua
+CooldownData.lua
 Auctionator.lua
 AuctionBrowser.lua
 AuctionCodec.lua
@@ -28,6 +31,7 @@ Widgets.lua
 AuctionTab.lua
 GuildPanel.lua
 BrowserData.lua
+CooldownPanel.lua
 Window.lua
 GuildTab.lua
 Mail.lua

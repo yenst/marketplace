@@ -7,7 +7,7 @@ ns.Sync = Sync
 Sync.PREFIX = "Marketplace"
 Sync.VERSION = "2"
 Sync.BUCKETS = 16
-local MAX_LINE = 250
+Sync.MAX_LINE = 250
 
 -- Codec ---------------------------------------------------------------------
 
@@ -97,7 +97,7 @@ end
 function Sync.Chunk(lines, head, items, sep)
     local line, count = head, 0
     for _, item in ipairs(items) do
-        if count > 0 and #line + #sep + #item > MAX_LINE then
+        if count > 0 and #line + #sep + #item > Sync.MAX_LINE then
             lines[#lines + 1] = line
             line, count = head, 0
         end

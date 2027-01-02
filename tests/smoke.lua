@@ -25,6 +25,7 @@ function Frame:GetFont()
 end
 function Frame:SetAutoFocus(enabled) self.autoFocus = enabled end
 function Frame:SetSize(width, height) self.layoutWidth, self.layoutHeight = width, height end
+function Frame:SetHeight(height) self.layoutHeight = height end
 function Frame:SetPoint(...) self.lastAnchor = { ... } end
 function Frame:SetScript(name, fn) self.scripts[name] = fn end
 function Frame:HookScript(name, fn)
@@ -36,7 +37,11 @@ function Frame:HookScript(name, fn)
 end
 function Frame:Fire(name, ...) if self.scripts[name] then self.scripts[name](self, ...) end end
 function Frame:Show() self.shown = true; self:Fire("OnShow") end
-function Frame:Hide() self.shown = false end
+function Frame:Hide()
+    if not self.shown then return end
+    self.shown = false
+    self:Fire("OnHide")
+end
 function Frame:SetShown(v) if v then self:Show() else self:Hide() end end
 function Frame:IsShown() return self.shown end
 function Frame:SetTexture(path) self.texture = path end
@@ -46,6 +51,10 @@ function Frame:GetPoint() return "CENTER", nil, "CENTER", 0, 0 end
 function Frame:CreateTexture() return newFrame("Texture") end
 function Frame:CreateFontString() return newFrame("FontString") end
 function Frame:RegisterEvent(e) local ev = rawget(self, "events") or {}; rawset(self, "events", ev); ev[e] = true end
+function Frame:RegisterUnitEvent(e, unit)
+    assert(unit == "player", "only subscribe to the player's casts")
+    self:RegisterEvent(e)
+end
 function Frame:UnregisterEvent(e) local ev = rawget(self, "events"); if ev then ev[e] = nil end end
 function Frame:GetItem() return "Wolf Pelt", "|cffffffff|Hitem:750::::::::30:::::|h[Wolf Pelt]|h|r" end
 function Frame:AddLine(text) rawset(self, "lastLine", text) end
@@ -528,6 +537,15 @@ do
     checkFooter(win.ah, win.ah.syncButton)
     checkFooter(win.guild, win.guild.refresh)
     assert(win.layoutWidth == 760 and win.layoutHeight == 680, "The browser footprint stays fixed")
+    local tracker = win.cooldowns
+    assert(tracker.header.shown and tracker.list.shown and tracker.empty.shown)
+    assert(tracker.summary.text == "0/0 ready" and not MarketplaceCooldownWindow, "no automatic pop-out")
+    local right = win.list.lastAnchor[2]
+    assert(right < -tracker.list.layoutWidth, "recipe list leaves room for guild cooldowns")
+    tracker.toggle:Fire("OnClick")
+    assert(not tracker.list.shown and win.list.lastAnchor[2] == -14, "hide restores full recipe width")
+    tracker.toggle:Fire("OnClick")
+    assert(tracker.list.shown and win.list.lastAnchor[2] == right)
 end
 local function visibleRows()
     local list = {}
@@ -543,6 +561,7 @@ local tabsShown = 0
 for _, tab in ipairs(win.tabs) do if tab.shown then tabsShown = tabsShown + 1 end end
 assert(tabsShown == 10, "tabs: All plus the 9 crafting professions (got " .. tabsShown .. ")")
 for _, tab in ipairs(win.tabs) do if tab.title == "Alchemy" then tab.scripts.OnClick(tab) end end
+assert(not win.cooldowns.header.shown and not win.cooldowns.list.shown, "profession tabs retain the wide recipe list")
 assert(win.headTitle.text == "Alchemy" and win.barText.text:find("^0 of %d+ patterns unlocked$"), "header: " .. win.barText.text)
 -- Nobody has Alchemy: its whole catalog sits under a collapsed group.
 rows = visibleRows()
@@ -1319,11 +1338,22 @@ do
         "W.Button and W.IconButton delegate to EUI with icon keepKeys")
     assert(skinCalls.Dropdown == 1 and skinCalls.EditBox == 1, "W.DropdownButton and W.SearchBox delegate to EUI")
 
+    SlashCmdList.MARKETPLACE("cd")
+    local tracker = MarketplaceCooldownWindow
+    assert(tracker and tracker.shown and tracker.parent == UIParent, "independent window from /mkt cd")
+    assert(skinCalls.Shell == 2 and skinCalls.CloseButton == 2 and skinCalls.Panel == 2,
+        "Ellesmere skins the standalone tracker shell, close and list")
+    assert(skinCalls.Button == 3 and skinCalls.EditBox == 2)
+    assert(tracker.cooldowns.rows[1].label:GetFont() == "Fonts\\CUSTOM.TTF")
+
     -- Live accent change propagates through OnLooksChanged.
     accentR, accentG, accentB = 0.05, 0.82, 0.62
     looksCb()
     assert(ns.Theme.accent[2] == 0.82, "OnLooksChanged updates Theme.accent live")
     assert(testWin.title.text:find("0dd19e", 1, true), "window title accent updates live")
+    assert(tracker.title.text:find("0dd19e", 1, true), "tracker follows live Ellesmere accent")
+    tracker.close:Fire("OnClick")
+    assert(not tracker.shown and not MarketplaceDB.settings.cooldownWindowOpen)
     assert(testBtn and testDrop and testIconBtn and testSearch and testTile, "skinned test widgets created")
 
     -- Opt-in Mail Recipe Suggestions: button on MailFrame, popup on click,
@@ -1541,8 +1571,25 @@ do
     local box = ui.W.SearchBox(area, 120, "Find", function() end)
     box:Fire("OnEditFocusGained")
     assert(calls.buttons == 2 and calls.focus)
+    local oldTracker = MarketplaceCooldownWindow
+    ui.Cooldowns = setmetatable({}, { __index = ns.Cooldowns })
+    ui.db = { settings = { cooldownWindowOpen = true, cooldownCompact = true }, cooldownFavorites = {} }
+    ui.BrowserData = { GuildContext = function() return {} end }
+    assert(loadfile("CooldownPanel.lua"))(addon, ui)
+    ui.CooldownPanel.Restore()
+    local tracker = MarketplaceCooldownWindow
+    assert(calls[tracker] == 1 and tracker.shown, "Daylight skins the saved tracker at login")
+    assert(not tracker.cooldowns.list.shown and tracker.cooldowns.fold.text.text == "Expand")
+    tracker.cooldowns.fold:Fire("OnClick")
+    assert(tracker.cooldowns.list.shown and tracker.cooldowns.search:GetFont() == "DaylightScaled")
+    tracker:Fire("OnSizeChanged")
+    assert(calls[tracker] == 2 and calls.buttons == 3, "Daylight skins the tracker on resize and its controls")
     font, accent = "SecondFont", 0.25
     events.StyleChanged()
+    assert(tracker.cooldowns.rows[1].label:GetFont() == font and tracker.title.text:find("|cff40b3cc", 1, true))
+    assert(tracker.cooldowns.search:GetFont() == "DaylightScaled", "tracker keeps Daylight's scaled search font")
+    tracker.close:Fire("OnClick")
+    _G.MarketplaceCooldownWindow = oldTracker
     assert(box:GetFont() == "DaylightScaled", "Daylight retains the scaled edit font on repaint")
     assert(ui.Theme.font == font and win.title:GetText():find("|cff40b3cc", 1, true))
     _G.DaylightUI.API.major = 2
@@ -1554,4 +1601,5 @@ do
     _G.EllesmereUI, _G.DaylightUI = oldEUI, oldDUI
 end
 
+assert(loadfile("tests/cooldown_ui.lua"))()
 print("smoke test passed")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.26
+
+- On **All professions**, check **Guild cooldowns** to see who can craft now and when each cooldown ends. Open a profession to scan your learned recipes.
+- Star a craft or right-click it to pin all its crafters in both cooldown lists. Recipe and Auction House favorites stay separate.
+- Use **Pop out**, `/mkt cd` or `/mkt cooldowns` to open the movable tracker. Search by craft or crafter, filter by **Online only** or **My characters**, or collapse it to the ready count. The tracker supports DaylightUI, EllesmereUI and the default Marketplace theme.
+- Marketplace automatically shares your character’s craft IDs and ready times with your guild. Guildmates need **0.1.26 or later** to share cooldowns. Offline timers use the last report. Recipe sharing still works with older versions.
+
 ## 0.1.25
 
 - Marketplace now follows DaylightUI’s font, colors and window controls. Search fields wait for a click before taking keyboard focus.

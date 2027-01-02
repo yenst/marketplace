@@ -302,6 +302,20 @@ end
 
 -- Buttons & dropdowns -------------------------------------------------------
 
+-- Prefer the auction house atlas, with the reputation star on older clients.
+function W.SetStar(tex, on, offAlpha)
+    if hasAtlas("auctionhouse-icon-favorite") then
+        tex:SetAtlas(on and "auctionhouse-icon-favorite" or "auctionhouse-icon-favorite-off")
+        tex:SetDesaturated(false)
+        tex:SetAlpha(on and 1 or (offAlpha or 0.5))
+    else
+        tex:SetTexture("Interface\\Common\\ReputationStar")
+        tex:SetTexCoord(0, 0.5, 0, 0.5)
+        tex:SetDesaturated(not on)
+        tex:SetAlpha(on and 1 or (offAlpha or 0.35))
+    end
+end
+
 local function paintButton(button)
     local S = Theme.skin
     if S and button._skinned then

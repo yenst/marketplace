@@ -19,6 +19,7 @@ local _, ns = ...
 --   R:2:<owner>=<hash>,…         "someone please send these copies".
 --   S:2:<profession>=<skill>,…   the sender's current skill levels (not in
 --                                the hash: levelling alone sends just this).
+--   K:1:…                        sender's craft timers (see CooldownSync).
 --   B:2:<hash>:<stamp>:<owner> P… C… I… E:<hash>
 --                                a copy (owner empty = the sender's own).
 --
@@ -226,6 +227,9 @@ function Sync.LearnSelf(sender)
     if data then
         data[sender] = nil -- an earlier version could store us as a guildmate
     end
+    local timers = ns.db.guildCooldowns and ns.db.guildCooldowns[currentGuild()]
+    if timers then timers[shortName(sender)] = nil end
+    if ns.Cooldowns and ns.Cooldowns.OnChange then ns.Cooldowns.OnChange() end
 end
 
 -- Saved guild data: db.guilds[guild][owner] = { professions, hash, stamp, updated, via }.
@@ -658,6 +662,7 @@ end
 
 local handlers = {}
 local presencePending = false  -- coalesce simultaneous login hellos into one A reply
+local cooldownPending = false
 local lastMatchAt = -math.huge -- last time someone's digest matched ours
 
 local function ready()
@@ -682,6 +687,7 @@ function handlers.H(sender, rest)
         afterGuild(math.random() * 6, function()
             presencePending = false
             control("A:" .. Sync.VERSION .. ":" .. Sync.MyHash())
+            if ns.CooldownSync then ns.CooldownSync.Send() end
         end)
     end
     if not matches(digest) then
@@ -690,6 +696,20 @@ function handlers.H(sender, rest)
 end
 
 function handlers.A() end -- Sync.seen is all it's for
+
+function handlers.K(sender, rest)
+    if not ns.CooldownSync or not ns.char then return end
+    if rest ~= ns.CooldownSync.REQUEST then
+        ns.CooldownSync.Receive(currentGuild(), sender, rest)
+        return
+    end
+    if cooldownPending or presencePending or not ns.char.cooldowns then return end
+    cooldownPending = true
+    afterGuild(jitter("cooldowns"), function()
+        cooldownPending = false
+        ns.CooldownSync.Send()
+    end)
+end
 
 -- Someone's skill levels moved: update their stored copy (not its hash).
 function handlers.S(sender, rest)
@@ -912,6 +932,8 @@ function resetSession()
     requested, wanted, retried = {}, {}, {}
     pendingSend, pendingList, incoming = {}, {}, {}
     presencePending = false
+    cooldownPending = false
+    if ns.CooldownSync then ns.CooldownSync.Reset() end
     lastMatchAt = -math.huge
     refresh = nil
     rosterSize, rosterSince = nil, nil
@@ -945,6 +967,7 @@ function Sync.Announce(force, tries)
     Sync.RequestRoster()
     debug("hello to guild")
     control(string.format("H:%s:%s:%s:%s", Sync.VERSION, Sync.MyHash(), Sync.code, Sync.Digest(myState(members()))))
+    if ns.CooldownSync then ns.CooldownSync.Send() end
 end
 
 -- Said hello in the guild we're in now? Otherwise (joined one, or the
@@ -987,6 +1010,7 @@ function Sync.RequestLatest()
     Sync.RequestRoster()
     debug("refresh: digest to the guild")
     control("D:" .. Sync.VERSION .. ":" .. Sync.Digest(myState(members())))
+    if ns.CooldownSync then control("K:" .. ns.CooldownSync.REQUEST) end
     refreshWait(r, Sync.REFRESH_QUIET)
     refreshChanged()
     return true

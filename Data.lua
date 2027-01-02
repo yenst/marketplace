@@ -88,6 +88,7 @@ end
 -- ctx = {
 --   own = { { key, name, class, professions, current = bool, partial = bool }, ... }
 --   guildData = { [sender] = { professions, updated } }            synced guildmates
+--   guildCooldowns = { [sender] = { cooldowns, updated } }          direct timer reports
 --   roster = { [shortName] = { online, class, lastOnline } }       guild roster
 --   seen = { [sender] = time }                                     running the addon this session
 --   trustRoster = bool   roster is complete: hide synced people not on it (left the guild)
@@ -96,7 +97,12 @@ end
 -- "Billy Joel", own = { …, partial = true }); a synced entry whose first
 -- name and class unambiguously match one of those is skipped.
 -- Returns { { key, name, class, state, lastOnline, updated, professions, mine } }.
-function Data.Crafters(ctx)
+-- With field = "cooldowns", use that field in place of professions throughout
+-- so a crafter reporting only an item cooldown still appears in the tracker.
+function Data.Crafters(ctx, field)
+    field = field or "professions"
+    local guildData = ctx.guildData
+    if field == "cooldowns" then guildData = ctx.guildCooldowns end
     local list, taken, partial = {}, {}, {}
     for _, c in ipairs(ctx.own or {}) do
         local short = Data.ShortName(c.name)
@@ -107,23 +113,29 @@ function Data.Crafters(ctx)
         end
         local r = (ctx.roster or {})[short]
         list[#list + 1] = {
-            key = key, name = short, class = c.class, mine = true, professions = c.professions or {},
+            key = key, name = short, class = c.class, mine = true, [field] = c[field] or {},
             state = ownState(c, r),
             lastOnline = r and r.lastOnline,
         }
         taken[short] = true
     end
-    local skipPartial = buildPartialSkips(partial, ctx.guildData, ctx.roster, taken)
-    for sender, entry in pairs(ctx.guildData or {}) do
+    -- Only recipes are relayed. A direct timer report from another player
+    -- is never our alt just because its first name matches.
+    local skipPartial = {}
+    if field == "professions" then
+        skipPartial = buildPartialSkips(partial, guildData, ctx.roster, taken)
+    end
+    for owner, entry in pairs(guildData or {}) do
+        local sender = entry.sender or owner
         local short = Data.ShortName(sender)
         local r = (ctx.roster or {})[short]
         local left = ctx.trustRoster and not r and not (ctx.seen or {})[sender]
-        if not taken[short] and not skipPartial[short] and not left and next(entry.professions or {}) then
+        if not taken[short] and not skipPartial[short] and not left and next(entry[field] or {}) then
             list[#list + 1] = {
                 key = short, name = short, class = r and r.class,
                 state = guildCrafterState(sender, r, ctx.seen),
                 lastOnline = r and r.lastOnline, updated = entry.updated,
-                professions = entry.professions or {},
+                [field] = entry[field],
             }
             taken[short] = true
         end

@@ -52,25 +52,36 @@ local function readRoster()
     return roster, size
 end
 
--- Rebuilds the given window model's guild context, crafters and recipe index.
-function BrowserData.Gather(model)
-    local guild = IsInGuild() and GetGuildInfo("player") or nil
+-- Returns the current guild, roster, own characters and sender-indexed data
+-- for Data.Crafters. The detached tracker needs no recipe catalog or index.
+function BrowserData.GuildContext()
+    local guild = IsInGuild() and GetGuildInfo and GetGuildInfo("player")
+    if guild == "" then guild = nil end
+    local roster, size = readRoster()
     local own = {}
     for k, c in pairs(ns.db.chars) do
         if c == ns.char or (guild and c.guild == guild) then
             local full = c.fullName or c.rosterName
-            own[#own + 1] = { key = not full and k or nil, name = full or c.name, class = c.class, professions = c.professions, current = c == ns.char, partial = not full }
+            own[#own + 1] = {
+                key = not full and k or nil, name = full or c.name, class = c.class,
+                professions = c.professions, cooldowns = c.cooldowns, current = c == ns.char, partial = not full,
+            }
         end
     end
-    local roster, size = readRoster()
-    local guildCtx = {
+    return {
         guild = guild,
         own = own,
         guildData = guild and ns.db.guilds[guild] or {},
+        guildCooldowns = guild and ns.db.guildCooldowns[guild] or {},
         roster = roster,
         seen = ns.Sync.seen,
         trustRoster = ns.Sync.Members() ~= nil,
-    }
+    }, size
+end
+
+-- Rebuilds the given window model's guild context, crafters and recipe index.
+function BrowserData.Gather(model)
+    local guildCtx, size = BrowserData.GuildContext()
     local crafters = Data.Crafters(guildCtx)
     model.guildCtx, model.crafters, model.rosterSize = guildCtx, crafters, size
     local names = {}

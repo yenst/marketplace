@@ -3,7 +3,8 @@
 date, time = os.date, os.time
 
 local ns = {}
-for _, file in ipairs({ "Init", "Scanner", "RecipeCodec", "Sync", "Data", "Catalog", "Auctionator", "AuctionBrowser", "AuctionCodec", "AuctionSync" }) do
+for _, file in ipairs({ "Init", "Scanner", "RecipeCodec", "Sync", "Data", "Catalog", "Cooldowns",
+        "CooldownSync", "CooldownData", "Auctionator", "AuctionBrowser", "AuctionCodec", "AuctionSync" }) do
     assert(loadfile(file .. ".lua"))("Marketplace", ns)
 end
 
@@ -27,6 +28,19 @@ test("Plural", function()
     eq(ns.Plural(1, "recipe"), "1 recipe")
     eq(ns.Plural(3, "recipe"), "3 recipes")
 end)
+
+test("Cooldown countdowns change units at the boundary and never go negative", function()
+    local format = ns.Cooldowns.TimeText
+    eq(format(-10), "Ready")
+    eq(format(0), "Ready")
+    eq(format(0.5), "1s")
+    eq(format(59), "59s")
+    eq(format(61), "1m 1s")
+    eq(format(3600), "1h 0m")
+    eq(format(90000), "1d 1h")
+end)
+
+assert(loadfile("tests/cooldowns.lua"))(test, eq)
 
 -- A fake C_TradeSkillUI shaped like Forever's (from /mkt probe trade).
 local function fakeTradeSkill(overrides)

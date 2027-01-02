@@ -31,6 +31,9 @@ local function initDB()
     db.favorites = db.favorites or {}
     -- Favourite auction items (account-wide): { [itemID] = true }.
     db.ahFavorites = db.ahFavorites or {}
+    -- Cooldown pins are independent of recipes and auction items.
+    db.cooldownFavorites = db.cooldownFavorites or {}
+    db.guildCooldowns = db.guildCooldowns or {}
     -- Guild-shared and local Auctionator scan metadata, by realm.
     db.ah = db.ah or {}
     -- Cached item names/qualities for instant Auction House search across logins.
@@ -67,6 +70,9 @@ local function loadCharacter()
     local name = UnitName("player")
     local guid = UnitGUID and UnitGUID("player")
     local hasGuid = guid and guid ~= ""
+    -- GetUnitName includes the Forever surname even before there is a roster.
+    local full = GetUnitName and ns.Data.ShortName(GetUnitName("player", true))
+    if not hasGuid and full and full ~= "" then name = full end
     local realm = realmFor(name, guid)
     -- Key by GUID when available: on WoW Forever UnitName("player") returns
     -- only the first name, so two characters with the same first name would
@@ -76,6 +82,7 @@ local function loadCharacter()
     ns.db.chars[key] = c
     c.guid = hasGuid and guid or nil
     c.name, c.realm = name, realm
+    if full and full:find(" ", 1, true) then c.rosterName = full end
     c.class = select(2, UnitClass("player"))
     c.lastSeen = time()
     ns.char = c
@@ -221,6 +228,9 @@ local function fixRealm()
             end
         end
         target.class, target.lastSeen = c.class, c.lastSeen
+        if c.cooldowns then
+            target.cooldowns = c.cooldowns
+        end
     else
         target = c
         ns.db.chars[key] = c
@@ -310,6 +320,9 @@ function handlers.PLAYER_LOGIN()
     noteGuild()
     noteRosterSelf()
     ns.Theme.Load()
+    ns.Cooldowns.Queue()
+    -- Let the optional skins finish their PLAYER_LOGIN callbacks first.
+    C_Timer.After(0, ns.CooldownPanel.Restore)
     attachAuctionator(function(_, isFull)
         ns.Refresh()
         if isFull and ns.AuctionSync then
@@ -332,6 +345,7 @@ function handlers.PLAYER_LOGIN()
         -- Update professions/skills before sending the login hello so our
         -- digest and any immediate sync never advertise stale data.
         local changed = ns.Scanner.QuietRun(true)
+        ns.Cooldowns.Update(nil, true)
         if changed then
             if ns.db.settings.debug then
                 ns.Print("updated professions without the profession window")
@@ -361,6 +375,7 @@ end
 
 function handlers.PLAYER_ENTERING_WORLD()
     fixRealm()
+    ns.Cooldowns.Queue()
     attachAuctionator()
 end
 
@@ -433,12 +448,28 @@ function handlers.MAIL_SEND_INFO_UPDATE()
 end
 
 function handlers.BAG_UPDATE_DELAYED()
+    ns.Cooldowns.Queue(helloReady)
     if ns.Mail then ns.Mail.OnBagUpdate() end
 end
+
+function handlers.SPELLS_CHANGED()
+    ns.Cooldowns.Queue(helloReady)
+end
+
+function handlers.UNIT_SPELLCAST_SUCCEEDED(unit, _, spellID)
+    if unit == "player" then ns.Cooldowns.Cast(spellID) end
+end
+
+function handlers.SPELL_UPDATE_COOLDOWN()
+    ns.Cooldowns.Queue()
+end
+handlers.BAG_UPDATE_COOLDOWN = handlers.SPELL_UPDATE_COOLDOWN
+handlers.PLAYER_REGEN_ENABLED = ns.Cooldowns.Resume
 
 -- A recipe learned: scan catalog for newly learned recipes without the window.
 -- A skill change alone only checks skill/maxSkill (unless a new profession appeared).
 function handlers.NEW_RECIPE_LEARNED()
+    ns.Cooldowns.Queue()
     if helloReady then
         ns.Scanner.QuietQueue(2, false)
     end
@@ -455,7 +486,11 @@ handlers.TRADE_SKILL_LIST_UPDATE = handlers.TRADE_SKILL_SHOW
 handlers.TRADE_SKILL_DATA_SOURCE_CHANGED = handlers.TRADE_SKILL_SHOW
 
 for event in pairs(handlers) do
-    pcall(events.RegisterEvent, events, event) -- some events don't exist on every client
+    if event == "UNIT_SPELLCAST_SUCCEEDED" and events.RegisterUnitEvent then
+        pcall(events.RegisterUnitEvent, events, event, "player")
+    else
+        pcall(events.RegisterEvent, events, event) -- some events don't exist on every client
+    end
 end
 events:SetScript("OnEvent", function(_, event, ...)
     handlers[event](...)
@@ -466,6 +501,7 @@ end)
 local HELP = {
     "/marketplace (or /mkt) - open the browser",
     "/mkt ah - open the Auction House prices tab",
+    "/mkt cooldowns (or /mkt cd) - toggle the standalone guild cooldown tracker",
     "/mkt settings - open Marketplace settings",
     "/mkt status - what Marketplace knows about this character's professions",
     "/mkt guild - guildmates' professions received so far",
@@ -480,6 +516,8 @@ local HELP = {
 local COMMANDS = {
     [""] = function() ns.Window.Toggle() end,
     ah = function() ns.Window.ShowAuctions() end,
+    cooldowns = function() ns.CooldownPanel.Toggle() end,
+    cd = function() ns.CooldownPanel.Toggle() end,
     settings = function() if ns.SettingsPanel then ns.SettingsPanel.Open() end end,
     options = function() if ns.SettingsPanel then ns.SettingsPanel.Open() end end,
     status = function() ns.Print("Professions: " .. professionSummary(ns.char)) end,
