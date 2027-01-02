@@ -374,6 +374,78 @@ test("Guild pins group the same craft across crafters and respect filters and ex
     eq(list({}, NOW + 8 * 86400).total, 2, "old peer reports expire but own characters remain")
 end)
 
+test("Only ready alts and cooldown favorites light the notification, once per timer", function()
+    local ns, state = client()
+    ns.char.cooldowns = { r18560 = { id = 18560, readyAt = 0 } }
+    ns.db.chars.ALT = { guild = state.guild, fullName = "My Alt",
+        cooldowns = { transmute = { id = 17187, readyAt = NOW + 2 } } }
+    receive(ns, packet(NOW, "i15846=0,r11479=" .. (NOW + 4)))
+    local ctx = ns.BrowserData.GuildContext()
+    local pins = { r11479 = true }
+    local function summary(at)
+        return ns.Cooldowns.List(ctx, { summaryOnly = true, includeAlts = true }, pins, at)
+    end
+    local full = ns.Cooldowns.List(ctx, { collapsed = { Favorites = true } }, pins, NOW + 4)
+    eq(full.alertCount, 2, "folded sections still alert")
+    ns.Cooldowns.Describe = function() error("folded count looked up a recipe or item") end
+    local s = summary(NOW)
+    eq(s.total, 4)
+    eq(s.ready, 2)
+    eq(s.alertCount, 0, "ordinary guild and current-character crafts are count only")
+    eq(s.nextChange, NOW + 2)
+    eq(#s.rows, 0)
+    s = summary(NOW + 2)
+    eq(s.alertCount, 1)
+    eq(s.alerts[1].crafter.name, "My Alt")
+    eq(s.nextChange, NOW + 4)
+    pins.transmute = true
+    eq(summary(NOW + 2).alertCount, 1, "an alt favorite has only one notification")
+    s = summary(NOW + 4)
+    eq(s.alertCount, full.alertCount)
+    eq(s.ready, full.ready)
+    eq(summary(NOW + 7 * 86400).alertCount, 1, "expired reports cannot keep an alert lit")
+    pins.r18560 = true
+    eq(summary(NOW).alertCount, 1, "a favorite on the current character counts")
+end)
+
+test("Personal tracker includes local alts across guilds without exposing them to the roster", function()
+    local ns, state = client()
+    ns.char.realm = "Here"
+    ns.db.chars.ALT = { guild = "Other", fullName = "Dan", realm = "There",
+        cooldowns = { r18560 = { id = 18560, readyAt = 0 } } }
+    ns.db.chars.SOLO = { fullName = "Solo", cooldowns = { i15846 = { id = 15846, item = true, readyAt = 0 } } }
+    receive(ns, packet(NOW, "r18560=0"))
+    local ctx = ns.BrowserData.GuildContext()
+    eq(#ctx.own, 1)
+    eq(ns.Cooldowns.List(ctx, {}, {}, NOW).total, 1, "unrelated alts stay out of All professions")
+    local all = ns.Cooldowns.List(ctx, { includeAlts = true }, {}, NOW)
+    eq(all.total, 3, "the current guild's Dan remains distinct")
+    eq(all.alertCount, 2)
+    local mine = ns.Cooldowns.List(ctx, { includeAlts = true, mine = true }, {}, NOW)
+    eq(mine.total, 2)
+    eq(mine.rows[1].crafter.name, "Dan-There")
+    state.guild = nil
+    local solo = ns.Cooldowns.List(ns.BrowserData.GuildContext(), { includeAlts = true }, {}, NOW)
+    eq(solo.total, 2, "leaving the guild retains only the local timers")
+    eq(solo.alertCount, 2)
+end)
+
+test("A large number of ready favorites keeps the tooltip preview bounded", function()
+    local ns = client()
+    local ctx = { guildCooldowns = {} }
+    for i = 1, 150 do
+        ctx.guildCooldowns["Crafter " .. i] = { updated = NOW, cooldowns = { r18560 = { id = 18560, readyAt = 0 } } }
+    end
+    local model = ns.Cooldowns.List(ctx, { summaryOnly = true }, { r18560 = true }, NOW)
+    eq(model.alertCount, 150)
+    eq(#model.alerts, 5)
+    ctx.own = { { name = "Zoe", cooldowns = { transmute = { id = 17187, readyAt = 0 } } } }
+    model = ns.Cooldowns.List(ctx, { summaryOnly = true }, { r18560 = true }, NOW)
+    eq(model.alertCount, 151)
+    eq(#model.alerts, 5)
+    eq(ns.Cooldowns.OwnerText(model.alerts[1].crafter), "Zoe · Alt", "alts get the first tooltip slots")
+end)
+
 test("Direct timer reports from namesakes survive partial names and roster changes", function()
     local ns = client()
     local data = { r18560 = { id = 18560, readyAt = 0 } }

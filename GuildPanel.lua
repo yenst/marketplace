@@ -437,6 +437,13 @@ local function buildGeneralSettings(panel, y)
             if ns.Mail then ns.Mail.Update() end
         end,
         "Show the opt-in Marketplace button on the mailbox to suggest guildmates who can learn recipes in your bags.")
+    y = addSettingToggle(panel, "Keep cooldown icon", y,
+        function() return settings().cooldownIcon ~= false end,
+        ns.CooldownPanel.SetIconEnabled,
+        "Keep the beaver on screen when the list is closed. A gold star marks ready alts and favorites.")
+    y = addSettingToggle(panel, "Lock cooldown icon", y,
+        ns.CooldownMover.IsLocked, ns.CooldownMover.SetLocked,
+        "Prevent dragging the beaver and title bar. You can still reposition it in your UI's Unlock Mode.")
     y = addSettingToggle(panel, "Sync debug output", y,
         function() return settings().debug == true end,
         function(v) settings().debug = v end,
@@ -514,7 +521,7 @@ local function buildActionSettings(panel, y)
     resetBtn:SetPoint("TOPLEFT", SETTINGS_INNER_PAD, y)
     W.Tooltip(resetBtn, function(tip)
         tip:AddLine("Reset Position")
-        tip:AddLine("Move the Marketplace window back to the center of the screen.", 1, 1, 1, true)
+        tip:AddLine("Reset the Marketplace window and cooldown icon to their default positions.", 1, 1, 1, true)
     end)
 
     local clearBtn = W.Button(panel, "Clear Names", ACTION_WIDTH, 22, function()

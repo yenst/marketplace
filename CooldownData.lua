@@ -7,6 +7,7 @@ local MINUTE, HOUR, DAY = 60, 3600, 86400
 local REPORT_LIFETIME = 7 * DAY
 local UNKNOWN_ICON = 134400
 local TRANSMUTE_ICON = 134459
+local ALERT_PREVIEW = 5
 local OTHER = "Other cooldowns"
 
 function Cooldowns.TimeText(seconds)
@@ -24,9 +25,18 @@ function Cooldowns.TimeText(seconds)
     return seconds .. "s"
 end
 
+-- A cooldown crafter's name, including the status shown in rows and alerts.
+function Cooldowns.OwnerText(crafter)
+    if crafter.state == "you" then return crafter.name .. " · You" end
+    if crafter.mine then return crafter.name .. " · Alt" end
+    if not Data.IsOnline(crafter.state) then return crafter.name .. " · Offline" end
+    return crafter.name
+end
+
 -- Guild messages carry IDs only. Resolve names in the local client, including
 -- non-recipe spells and tools that have no entry in the recipe catalog.
-local function describe(key, cd)
+-- Returns { name, icon, keywords? } for a saved { id, item? } timer.
+function Cooldowns.Describe(key, cd)
     if key == Cooldowns.TRANSMUTE then
         return { name = "Shared transmute", icon = TRANSMUTE_ICON, keywords = "alchemy arcanite" }
     end
@@ -51,6 +61,23 @@ local function matches(crafter, info, query)
         or (info.keywords and info.keywords:find(query, 1, true))
 end
 
+local function countReady(result, crafter, key, cd, favorite)
+    result.ready = result.ready + 1
+    local alt = crafter.mine and crafter.state ~= "you"
+    if not alt and not favorite then return end
+    result.alertCount = result.alertCount + 1
+    -- Many guildmates can have the same favorite ready. Give the player's
+    -- own alts the first slots even when their names sort last.
+    local index = #result.alerts + 1
+    if alt then
+        result.altCount = result.altCount + 1
+        index = result.altCount
+    end
+    if index > ALERT_PREVIEW then return end
+    table.insert(result.alerts, index, { key = key, cd = cd, crafter = crafter })
+    result.alerts[ALERT_PREVIEW + 1] = nil
+end
+
 local function addTimer(result, crafter, key, cd)
     local now = result.now
     -- Do not keep showing "Ready" forever for a member who stopped sharing.
@@ -60,22 +87,28 @@ local function addTimer(result, crafter, key, cd)
         if expires <= now then return end
         result.nextChange = math.min(result.nextChange, expires)
     end
-    local info = result.labels[key] or describe(key, cd)
-    result.labels[key] = info
-    if not matches(crafter, info, result.query) then return end
+    -- The folded icon only needs timestamps. Avoid recipe and item lookups
+    -- during guild updates until a list or the icon tooltip is actually open.
+    local info
+    if not result.summaryOnly then
+        info = result.labels[key] or Cooldowns.Describe(key, cd)
+        result.labels[key] = info
+        if not matches(crafter, info, result.query) then return end
+    end
     local favorite = result.favorites[key] == true
-    local group = favorite and result.pinned or result.other
     local left = math.max(0, cd.readyAt - now)
+    result.total = result.total + 1
+    if left == 0 then
+        countReady(result, crafter, key, cd, favorite)
+    else
+        result.nextChange = math.min(result.nextChange, cd.readyAt)
+    end
+    if result.summaryOnly then return end
+    local group = favorite and result.pinned or result.other
     group[#group + 1] = {
         key = key, cd = cd, crafter = crafter, name = info.name, icon = info.icon,
         left = left, favorite = favorite,
     }
-    result.total = result.total + 1
-    if left == 0 then
-        result.ready = result.ready + 1
-    else
-        result.nextChange = math.min(result.nextChange, cd.readyAt)
-    end
 end
 
 local function addCrafter(result, crafter, filter)
@@ -111,13 +144,18 @@ local function appendGroup(rows, group, title, collapsed)
 end
 
 -- ctx = BrowserData.GuildContext(), filter = { query?, member?, onlineOnly?,
--- mine?, collapsed? }, favorites = { [craft key] = true }. Returns { rows,
--- ready, total, nextChange } with the next absolute time requiring a re-sort.
+-- mine?, collapsed?, includeAlts?, summaryOnly? }, favorites = { [craft key] = true }.
+-- Returns { rows, ready, total, nextChange, alertCount, alerts }. alerts holds
+-- a bounded preview of ready alt/favorite { key, cd, crafter } entries.
 function Cooldowns.List(ctx, filter, favorites, now)
     local result = {
         now = now, query = (filter.query or ""):lower():match("^%s*(.-)%s*$"), favorites = favorites,
         pinned = {}, other = {}, labels = {}, ready = 0, total = 0, nextChange = math.huge,
+        summaryOnly = filter.summaryOnly, alertCount = 0, altCount = 0, alerts = {},
     }
+    if filter.includeAlts then
+        for _, alt in ipairs(ctx.otherAlts or {}) do addCrafter(result, alt, filter) end
+    end
     for _, crafter in ipairs(Data.Crafters(ctx, "cooldowns")) do
         addCrafter(result, crafter, filter)
     end
@@ -128,5 +166,8 @@ function Cooldowns.List(ctx, filter, favorites, now)
     local title
     if #result.pinned > 0 then title = OTHER end
     appendGroup(rows, result.other, title, collapsed)
-    return { rows = rows, ready = result.ready, total = result.total, nextChange = result.nextChange }
+    return {
+        rows = rows, ready = result.ready, total = result.total, nextChange = result.nextChange,
+        alertCount = result.alertCount, alerts = result.alerts,
+    }
 end

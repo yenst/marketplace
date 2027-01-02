@@ -776,6 +776,7 @@ function W.Window(globalName, width, height, title, onMove, footerHeight)
     end
 
     local bar = CreateFrame("Frame", nil, frame)
+    frame.titleBar = bar
     bar:SetPoint("TOPLEFT")
     bar:SetPoint("TOPRIGHT")
     bar:SetHeight(W.TITLE_BAR_HEIGHT)

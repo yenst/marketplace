@@ -1628,7 +1628,7 @@ end
 function Window.ResetPosition()
     if ns.db and ns.db.settings then
         ns.db.settings.windowPos = nil
-        ns.CooldownPanel.ResetPosition()
+        ns.CooldownMover.ResetPosition()
     end
     if frame then
         frame:ClearAllPoints()

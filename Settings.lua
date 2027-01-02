@@ -7,7 +7,7 @@ local SettingsPanel = {}
 ns.SettingsPanel = SettingsPanel
 
 local PANEL_WIDTH = 440
-local PANEL_HEIGHT = 470
+local PANEL_HEIGHT = 506
 local LEFT_PAD = 16
 local COL_OFFSET = 220
 local ROW_GAP = -4
@@ -216,6 +216,15 @@ local function buildPanel()
         end,
         "Show the opt-in Marketplace button on the mailbox to suggest guildmates who can learn recipes in your bags.")
 
+    makeCheckboxPair(
+        "Keep Cooldown Icon",
+        function() return settings().cooldownIcon ~= false end,
+        ns.CooldownPanel.SetIconEnabled,
+        "Keep the beaver on screen when the list is closed. A gold star marks ready alts and favorites.",
+        "Lock Cooldown Icon",
+        ns.CooldownMover.IsLocked, ns.CooldownMover.SetLocked,
+        "Prevent dragging the beaver and title bar. You can still reposition it in your UI's Unlock Mode.")
+
     makeCheckbox(
         "Sync Debug Output",
         function() return settings().debug == true end,
@@ -303,7 +312,7 @@ local function buildPanel()
             ns.Window.ResetPosition()
         end
         ns.Print("Window position reset.")
-    end, "Move the Marketplace window back to the center of the screen.")
+    end, "Reset the Marketplace window and cooldown icon to their default positions.")
 
     makeActionButton("Clear Name Cache", 136, resetBtn, function()
         if ns.AuctionTab and ns.AuctionTab.ClearNameCache then

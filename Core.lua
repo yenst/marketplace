@@ -6,6 +6,8 @@ local DEFAULT_SETTINGS = {
     tooltips = true,
     guildTab = true,
     mailHelper = true,
+    cooldownIcon = true,
+    cooldownIconLocked = false,
     ahTab = true,
     ahSync = true,
     ahAutoSync = true,
@@ -501,7 +503,7 @@ end)
 local HELP = {
     "/marketplace (or /mkt) - open the browser",
     "/mkt ah - open the Auction House prices tab",
-    "/mkt cooldowns (or /mkt cd) - toggle the standalone guild cooldown tracker",
+    "/mkt cooldowns (or /mkt cd) - expand or fold the cooldown list beside its icon",
     "/mkt settings - open Marketplace settings",
     "/mkt status - what Marketplace knows about this character's professions",
     "/mkt guild - guildmates' professions received so far",

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.27
+
+- The cooldown tracker now folds into a draggable beaver icon that stays on screen. Click it or use `/mkt cd` to toggle the list. Turn off **Keep cooldown icon** in settings to hide it while folded.
+- A green number counts all ready timers. A gold star appears when an alt or a favorite craft is ready, even if your filters hide it. Hover to see who's ready.
+- Move **Marketplace cooldowns** in EllesmereUI (`/unlock`) or DaylightUI (`/dui unlock`). Right-click the beaver or check **Lock icon** to prevent accidental drags. Marketplace remembers the lock across logins.
+- The floating tracker includes saved alts outside your current guild. Their timers stay on your account.
+
 ## 0.1.26
 
 - On **All professions**, check **Guild cooldowns** to see who can craft now and when each cooldown ends. Open a profession to scan your learned recipes.

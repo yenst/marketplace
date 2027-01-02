@@ -52,13 +52,28 @@ local function readRoster()
     return roster, size
 end
 
+-- Personal timers can outlive a guild change. Keep these alts out of the
+-- guild index and away from the current roster's same-named characters.
+local function otherAlt(key, char)
+    local name = ns.Data.ShortName(char.fullName or char.rosterName or char.name)
+    local realm = char.realm
+    if realm and realm ~= "" and ns.char and realm ~= ns.char.realm then
+        name = name .. "-" .. realm
+    end
+    return {
+        key = key, name = name, class = char.class, state = "offline",
+        mine = true, cooldowns = char.cooldowns,
+    }
+end
+
 -- Returns the current guild, roster, own characters and sender-indexed data
--- for Data.Crafters. The detached tracker needs no recipe catalog or index.
+-- for Data.Crafters. otherAlts contains local timer owners outside the guild,
+-- used only by the standalone tracker and its icon.
 function BrowserData.GuildContext()
     local guild = IsInGuild() and GetGuildInfo and GetGuildInfo("player")
     if guild == "" then guild = nil end
     local roster, size = readRoster()
-    local own = {}
+    local own, otherAlts = {}, {}
     for k, c in pairs(ns.db.chars) do
         if c == ns.char or (guild and c.guild == guild) then
             local full = c.fullName or c.rosterName
@@ -66,11 +81,14 @@ function BrowserData.GuildContext()
                 key = not full and k or nil, name = full or c.name, class = c.class,
                 professions = c.professions, cooldowns = c.cooldowns, current = c == ns.char, partial = not full,
             }
+        elseif c.cooldowns and next(c.cooldowns) then
+            otherAlts[#otherAlts + 1] = otherAlt(k, c)
         end
     end
     return {
         guild = guild,
         own = own,
+        otherAlts = otherAlts,
         guildData = guild and ns.db.guilds[guild] or {},
         guildCooldowns = guild and ns.db.guildCooldowns[guild] or {},
         roster = roster,

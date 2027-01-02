@@ -31,6 +31,8 @@ Widgets.lua
 AuctionTab.lua
 GuildPanel.lua
 BrowserData.lua
+CooldownMover.lua
+CooldownIcon.lua
 CooldownPanel.lua
 Window.lua
 GuildTab.lua

@@ -25,6 +25,10 @@ function Frame:GetFont()
 end
 function Frame:SetAutoFocus(enabled) self.autoFocus = enabled end
 function Frame:SetSize(width, height) self.layoutWidth, self.layoutHeight = width, height end
+function Frame:GetSize() return self.layoutWidth, self.layoutHeight end
+function Frame:RegisterForClicks(...) self.clicks = { ... } end
+function Frame:StartMoving() self.moving = true end
+function Frame:StopMovingOrSizing() self.moving = false end
 function Frame:SetHeight(height) self.layoutHeight = height end
 function Frame:SetPoint(...) self.lastAnchor = { ... } end
 function Frame:SetScript(name, fn) self.scripts[name] = fn end
@@ -45,11 +49,16 @@ end
 function Frame:SetShown(v) if v then self:Show() else self:Hide() end end
 function Frame:IsShown() return self.shown end
 function Frame:SetTexture(path) self.texture = path end
+function Frame:SetChecked(checked) self.checked = checked end
+function Frame:GetChecked() return self.checked end
 function Frame:SetText(t) self.text = t end
 function Frame:GetText() return self.text end
 function Frame:GetPoint() return "CENTER", nil, "CENTER", 0, 0 end
 function Frame:CreateTexture() return newFrame("Texture") end
-function Frame:CreateFontString() return newFrame("FontString") end
+function Frame:CreateFontString()
+    self.lastText = newFrame("FontString")
+    return self.lastText
+end
 function Frame:RegisterEvent(e) local ev = rawget(self, "events") or {}; rawset(self, "events", ev); ev[e] = true end
 function Frame:RegisterUnitEvent(e, unit)
     assert(unit == "player", "only subscribe to the player's casts")
@@ -93,6 +102,7 @@ GetRealmName = function() return "Mirage" end
 
 local ns = {}
 for line in io.lines("Marketplace.toc") do
+    line = line:gsub("\r$", "") -- release packages ship a Windows manifest
     if line:match("%.lua$") then
         assert(loadfile(line))("Marketplace", ns)
     end
@@ -539,7 +549,15 @@ do
     assert(win.layoutWidth == 760 and win.layoutHeight == 680, "The browser footprint stays fixed")
     local tracker = win.cooldowns
     assert(tracker.header.shown and tracker.list.shown and tracker.empty.shown)
+    local icon = ns.CooldownIcon.Button()
     assert(tracker.summary.text == "0/0 ready" and not MarketplaceCooldownWindow, "no automatic pop-out")
+    assert(icon.shown and icon.parent == UIParent and icon.layoutWidth == 32 and icon.layoutHeight == 32)
+    assert(icon.count.text == "" and not icon.badge.shown, "the icon alone appears at login")
+    assert(icon.icon.texture == ns.ICON, "the cooldown launcher uses the Marketplace beaver")
+    ns.CooldownPanel.SetIconEnabled(false)
+    assert(not icon.shown and not MarketplaceDB.settings.cooldownIcon)
+    ns.CooldownPanel.SetIconEnabled(true)
+    assert(icon.shown and not MarketplaceCooldownWindow, "re-enable without building the list")
     local right = win.list.lastAnchor[2]
     assert(right < -tracker.list.layoutWidth, "recipe list leaves room for guild cooldowns")
     tracker.toggle:Fire("OnClick")
@@ -1216,6 +1234,35 @@ do
     assert(win.guildTab and win.guild, "Guild & Settings tab built under AH")
     win.guildTab.scripts.OnClick(win.guildTab)
     assert(win.guild.shown and not win.browse.shown and not win.ah.shown, "clicking Guild & Settings tab switches view")
+    do
+        local function control(label)
+            for _, f in ipairs(allFrames) do
+                if rawget(f, "lastText") and f.lastText.text == label then return f end
+            end
+            error("missing " .. label)
+        end
+        local native = control("Keep Cooldown Icon")
+        local guild = control("Keep cooldown icon")
+        assert(native:GetChecked() and ns.CooldownIcon.Visible())
+        native:SetChecked(false)
+        native:Fire("OnClick")
+        assert(not ns.CooldownIcon.Visible() and not MarketplaceDB.settings.cooldownIcon)
+        guild:Fire("OnClick")
+        assert(native:GetChecked() and ns.CooldownIcon.Visible(), "icon settings stay in sync")
+        local lock = control("Lock Cooldown Icon")
+        local guildLock = control("Lock cooldown icon")
+        local icon = ns.CooldownIcon.Button()
+        assert(not lock:GetChecked() and not ns.CooldownMover.IsLocked())
+        guildLock:Fire("OnClick")
+        assert(lock:GetChecked() and MarketplaceDB.settings.cooldownIconLocked)
+        icon:Fire("OnClick", "RightButton")
+        assert(not lock:GetChecked() and not MarketplaceCooldownWindow, "right-click syncs without expanding")
+        lock:SetChecked(true)
+        lock:Fire("OnClick")
+        assert(ns.CooldownMover.IsLocked(), "the native setting updates the live icon")
+        guildLock:Fire("OnClick")
+        assert(not lock:GetChecked() and not ns.CooldownMover.IsLocked())
+    end
     assert(win.guild.headSummary.text:find("online with Marketplace"), "Guild header summary: " .. tostring(win.guild.headSummary.text))
     assert(win.guild.headTitle.text ~= "" and win.guild.footer.text:find("^%d+ members?$"),
         "Guild header names the guild and footer only counts members: " .. tostring(win.guild.footer.text))
@@ -1352,8 +1399,20 @@ do
     assert(ns.Theme.accent[2] == 0.82, "OnLooksChanged updates Theme.accent live")
     assert(testWin.title.text:find("0dd19e", 1, true), "window title accent updates live")
     assert(tracker.title.text:find("0dd19e", 1, true), "tracker follows live Ellesmere accent")
+    assert(ns.CooldownIcon.Button().count:GetFont() == "Fonts\\CUSTOM.TTF")
     tracker.close:Fire("OnClick")
     assert(not tracker.shown and not MarketplaceDB.settings.cooldownWindowOpen)
+    assert(ns.CooldownIcon.Visible(), "close leaves the icon on screen")
+    do
+        local skinUI = setmetatable({}, { __index = ns })
+        assert(loadfile("CooldownMover.lua"))("Marketplace", skinUI)
+        assert(loadfile("CooldownIcon.lua"))("Marketplace", skinUI)
+        skinUI.CooldownIcon.UpdateVisibility()
+        local anchor = skinUI.CooldownIcon.Button()
+        assert(skinCalls.Button == 4 and skinCalls.ButtonKeep[1] == "icon" and anchor.icon.texture == ns.ICON,
+            "Ellesmere skins the icon while preserving the beaver")
+        anchor:Hide()
+    end
     assert(testBtn and testDrop and testIconBtn and testSearch and testTile, "skinned test widgets created")
 
     -- Opt-in Mail Recipe Suggestions: button on MailFrame, popup on click,
@@ -1575,20 +1634,28 @@ do
     ui.Cooldowns = setmetatable({}, { __index = ns.Cooldowns })
     ui.db = { settings = { cooldownWindowOpen = true, cooldownCompact = true }, cooldownFavorites = {} }
     ui.BrowserData = { GuildContext = function() return {} end }
+    assert(loadfile("CooldownMover.lua"))(addon, ui)
+    assert(loadfile("CooldownIcon.lua"))(addon, ui)
     assert(loadfile("CooldownPanel.lua"))(addon, ui)
     ui.CooldownPanel.Restore()
+    local icon = ui.CooldownIcon.Button()
+    assert(icon.shown and calls.buttons == 3 and MarketplaceCooldownWindow == oldTracker,
+        "Daylight skins the saved compact tracker as just an icon")
+    assert(ui.db.settings.cooldownCompact == nil and not ui.db.settings.cooldownWindowOpen)
+    icon:Fire("OnClick")
     local tracker = MarketplaceCooldownWindow
-    assert(calls[tracker] == 1 and tracker.shown, "Daylight skins the saved tracker at login")
-    assert(not tracker.cooldowns.list.shown and tracker.cooldowns.fold.text.text == "Expand")
-    tracker.cooldowns.fold:Fire("OnClick")
+    assert(calls[tracker] == 1 and tracker.shown and tracker.lastAnchor[2] == icon,
+        "Daylight skins the expanded list at the icon")
     assert(tracker.cooldowns.list.shown and tracker.cooldowns.search:GetFont() == "DaylightScaled")
     tracker:Fire("OnSizeChanged")
-    assert(calls[tracker] == 2 and calls.buttons == 3, "Daylight skins the tracker on resize and its controls")
+    assert(calls[tracker] == 2 and calls.buttons == 4, "Daylight skins the tracker on resize and its controls")
     font, accent = "SecondFont", 0.25
     events.StyleChanged()
     assert(tracker.cooldowns.rows[1].label:GetFont() == font and tracker.title.text:find("|cff40b3cc", 1, true))
     assert(tracker.cooldowns.search:GetFont() == "DaylightScaled", "tracker keeps Daylight's scaled search font")
+    assert(icon.count:GetFont() == font and icon.icon.texture == ui.ICON, "restyling preserves beaver and count")
     tracker.close:Fire("OnClick")
+    assert(icon.shown and not tracker.shown)
     _G.MarketplaceCooldownWindow = oldTracker
     assert(box:GetFont() == "DaylightScaled", "Daylight retains the scaled edit font on repaint")
     assert(ui.Theme.font == font and win.title:GetText():find("|cff40b3cc", 1, true))
@@ -1602,4 +1669,5 @@ do
 end
 
 assert(loadfile("tests/cooldown_ui.lua"))()
+assert(loadfile("tests/cooldown_movers.lua"))()
 print("smoke test passed")

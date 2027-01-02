@@ -3,6 +3,8 @@ local _, ns = ...
 -- A shared scrolling list for All professions and the movable cooldown window.
 -- Countdown ticks update visible text only, never the recipe index or network.
 local W, Theme, Data, Cooldowns = ns.W, ns.Theme, ns.Data, ns.Cooldowns
+local Icon = ns.CooldownIcon
+local Mover = ns.CooldownMover
 local Panel = {}
 ns.CooldownPanel = Panel
 
@@ -13,13 +15,13 @@ local SCROLL_GAP, SCROLL_STEP = 12, 3
 local LABEL_X, TIMER_WIDTH = 56, 68
 local HEADER_HEIGHT, BUTTON_HEIGHT = 42, 22
 local TOGGLE_WIDTH, POP_OUT_WIDTH = 56, 74
+local MINE_WIDTH, LOCK_WIDTH = 134, 102
 local TITLE = "Guild cooldowns"
 local WINDOW_WIDTH, WINDOW_ROWS = 356, 8
 local PAD, SEARCH_HEIGHT, SEARCH_WIDTH = 10, 24, 210
 local TOP = W.TITLE_BAR_HEIGHT + SEARCH_HEIGHT + 2 * PAD
-local COMPACT_HEIGHT = W.TITLE_BAR_HEIGHT + W.FOOTER_BAR_HEIGHT
-local WINDOW_HEIGHT = TOP + ROW_HEIGHT * WINDOW_ROWS + 2 * INSET + PAD + W.FOOTER_BAR_HEIGHT
-local DEFAULT_X, DEFAULT_Y = -60, -140
+local WINDOW_CHROME = TOP + PAD + W.FOOTER_BAR_HEIGHT
+local EMPTY_ROWS = 2
 local REFRESH_DELAY = 0.15
 local TICK_SECONDS = 1
 local RECENT_REPORT = 60
@@ -144,15 +146,7 @@ end
 
 local function paintOwner(row, c)
     local color = c.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[c.class]
-    local label = c.name
-    if c.state == "you" then
-        label = label .. " · You"
-    elseif c.mine then
-        label = label .. " · Alt"
-    elseif not Data.IsOnline(c.state) then
-        label = label .. " · Offline"
-    end
-    row.owner:SetText(label)
+    row.owner:SetText(Cooldowns.OwnerText(c))
     if color and Data.IsOnline(c.state) then
         row.owner:SetTextColor(color.r, color.g, color.b)
     else
@@ -227,32 +221,60 @@ local function visible(view)
     return view and view.frame:IsShown() and view.header:IsShown()
 end
 
+local function listHeight(count)
+    if count == 0 then count = EMPTY_ROWS end
+    return math.min(count, WINDOW_ROWS) * ROW_HEIGHT + 2 * INSET
+end
+
 local function rebuild(view, context, shared)
     context = context or ns.BrowserData.GuildContext()
     local model = shared or Cooldowns.List(context, view.filter, ns.db.cooldownFavorites, ns.Now())
     view.model = model
     view.summary:SetText(string.format("%d/%d ready", model.ready, model.total))
     view.summary:SetTextColor(unpack(model.ready > 0 and Theme.online or Theme.muted))
+    if view == detached then
+        local height = listHeight(#model.rows)
+        if height ~= view.listHeight then
+            view.listHeight = height
+            view.list:SetHeight(height)
+            view.frame:SetHeight(WINDOW_CHROME + height)
+        end
+    end
     if view.list:IsShown() then drawList(view, view.offset) end
     return model
 end
 
 -- A large guild can have thousands of timers. Both windows can read one
 -- sorted list while keeping their own scroll positions and group controls.
-local function sameFilters(a, b)
-    return not a.member and not b.mine and a.query == b.query and a.onlineOnly == b.onlineOnly
+local function sameFilters(a, b, context)
+    return not next(context.otherAlts or {}) and not a.member and not b.mine
+        and a.query == b.query and a.onlineOnly == b.onlineOnly
         and not next(a.collapsed) and not next(b.collapsed)
+end
+
+local function fullModel(view, context)
+    if view == inline and next(context.otherAlts or {}) then return end
+    local f = view.filter
+    if not f.member and not f.mine and not f.onlineOnly and (f.query or "") == "" then
+        return view.model
+    end
 end
 
 function Panel.Refresh(context)
     local showInline, showDetached = visible(inline), visible(detached)
-    if not showInline and not showDetached then return end
+    if not showInline and not showDetached and not Icon.Visible() then return end
     context = context or ns.BrowserData.GuildContext()
-    local shared
-    if showInline then shared = rebuild(inline, context) end
-    if not showDetached then return end
-    if shared and not sameFilters(inline.filter, detached.filter) then shared = nil end
-    rebuild(detached, context, shared)
+    local shared, unfiltered
+    if showInline then
+        shared = rebuild(inline, context)
+        unfiltered = fullModel(inline, context)
+    end
+    if showDetached then
+        if shared and not sameFilters(inline.filter, detached.filter, context) then shared = nil end
+        rebuild(detached, context, shared)
+        unfiltered = unfiltered or fullModel(detached, context)
+    end
+    Icon.Refresh(context, unfiltered)
 end
 
 local function tick(view, elapsed)
@@ -262,11 +284,7 @@ local function tick(view, elapsed)
     view.elapsed = 0
     local now = ns.Now()
     if now >= view.model.nextChange then
-        if inline and detached and inline.model == detached.model then
-            Panel.Refresh()
-        else
-            rebuild(view)
-        end
+        Panel.Refresh()
         return
     end
     if not view.list:IsShown() then return end
@@ -281,7 +299,7 @@ end
 -- when the recipe browser is closed and only the detached tracker is visible.
 local queued = false
 function Cooldowns.OnChange()
-    if queued or (not visible(inline) and not visible(detached)) then return end
+    if queued or (not visible(inline) and not visible(detached) and not Icon.Visible()) then return end
     queued = true
     C_Timer.After(REFRESH_DELAY, function()
         queued = false
@@ -306,7 +324,7 @@ function Panel.Build(browser, height)
     view.popOut = W.Button(header, "Pop out", POP_OUT_WIDTH, BUTTON_HEIGHT, Panel.Toggle)
     view.popOut:SetPoint("RIGHT")
     W.Tooltip(view.popOut, function(tip)
-        tip:AddLine("Toggle the standalone tracker (/mkt cd).")
+        tip:AddLine("Toggle the list beside your cooldown icon (/mkt cd).")
     end)
     view.toggle = W.Button(header, "Hide", TOGGLE_WIDTH, BUTTON_HEIGHT, function()
         ns.db.settings.hideCooldowns = not ns.db.settings.hideCooldowns
@@ -337,35 +355,6 @@ end
 
 -- Detached window -----------------------------------------------------------
 
-local function place(frame)
-    local pos = ns.db.settings.cooldownWindowPos
-    frame:ClearAllPoints()
-    if type(pos) == "table" and pos[1] and pos[2] and pos[3] and pos[4] then
-        frame:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
-    else
-        frame:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", DEFAULT_X, DEFAULT_Y)
-    end
-end
-
-local function rememberPosition(point, relative, x, y)
-    -- Keep the title bar in place when a dragged window folds or unfolds.
-    local left, top = detached.frame:GetLeft(), detached.frame:GetTop()
-    if left and top then
-        point, relative, x, y = "TOPLEFT", "BOTTOMLEFT", left, top
-    end
-    ns.db.settings.cooldownWindowPos = { point, relative, math.floor(x + 0.5), math.floor(y + 0.5) }
-    place(detached.frame)
-end
-
-local function setCompact(view, compact)
-    ns.db.settings.cooldownCompact = compact
-    view.frame:SetHeight(compact and COMPACT_HEIGHT or WINDOW_HEIGHT)
-    view.list:SetShown(not compact)
-    view.search:SetShown(not compact)
-    view.online:SetShown(not compact)
-    view.fold:SetLabel(compact and "Expand" or "Collapse")
-end
-
 local function changeFilter(view, key, value)
     view.filter[key], view.offset = value, 0
     rebuild(view)
@@ -385,31 +374,40 @@ local function buildControls(view)
     view.mine = W.Toggle(frame, "My characters", function() return filter.mine end, function(on)
         changeFilter(view, "mine", on)
     end)
+    view.mine:SetWidth(MINE_WIDTH)
     view.mine:SetPoint("LEFT", frame, "BOTTOMLEFT", PAD, W.FOOTER_BAR_HEIGHT / 2)
-    view.fold = W.Button(frame, "Collapse", POP_OUT_WIDTH, BUTTON_HEIGHT, function()
-        setCompact(view, not ns.db.settings.cooldownCompact)
-        rebuild(view)
+    view.lock = W.Toggle(frame, "Lock icon", Mover.IsLocked, Mover.ToggleLock)
+    view.lock:SetWidth(LOCK_WIDTH)
+    view.lock:SetPoint("LEFT", view.mine, "RIGHT", PAD, 0)
+    W.Tooltip(view.lock, function(tip)
+        tip:AddLine("Prevent dragging the beaver and title bar.")
+        tip:AddLine(Mover.EditorHint() or Mover.LockHint(), 0.7, 0.7, 0.7)
     end)
+    view.fold = W.Button(frame, "Collapse", POP_OUT_WIDTH, BUTTON_HEIGHT, function() frame:Hide() end)
     view.fold:SetPoint("RIGHT", frame, "BOTTOMRIGHT", -PAD, W.FOOTER_BAR_HEIGHT / 2)
 end
 
 local function buildWindow()
-    local frame = W.Window("MarketplaceCooldownWindow", WINDOW_WIDTH, WINDOW_HEIGHT, TITLE, rememberPosition)
-    local filter = { query = "", onlineOnly = false, collapsed = {} }
+    local height = listHeight(WINDOW_ROWS)
+    local frame = W.Window("MarketplaceCooldownWindow", WINDOW_WIDTH, WINDOW_CHROME + height, TITLE)
+    local filter = { query = "", onlineOnly = false, collapsed = {}, includeAlts = true }
     local view = { frame = frame, header = frame, summary = frame.subtitle, filter = filter }
     detached, frame.cooldowns = view, view
     frame.title:SetPoint("RIGHT", frame.subtitle, "LEFT", -PAD, 0)
-    place(frame)
-    buildList(view, frame, WINDOW_WIDTH - 2 * PAD, WINDOW_ROWS * ROW_HEIGHT + 2 * INSET)
+    Icon.Attach(frame)
+    buildList(view, frame, WINDOW_WIDTH - 2 * PAD, height)
     view.list:SetPoint("TOPLEFT", PAD, -TOP)
     buildControls(view)
-    setCompact(view, ns.db.settings.cooldownCompact == true)
     frame:HookScript("OnShow", function()
         ns.db.settings.cooldownWindowOpen = true
-        rebuild(view)
+        Icon.UpdateVisibility()
+        Panel.Refresh()
     end)
     frame:HookScript("OnHide", function()
-        if not frame:IsShown() then ns.db.settings.cooldownWindowOpen = false end
+        if frame:IsShown() then return end
+        ns.db.settings.cooldownWindowOpen = false
+        view.search:ClearFocus()
+        Icon.UpdateVisibility()
     end)
     frame:HookScript("OnUpdate", function(_, dt) tick(view, dt) end)
 end
@@ -422,14 +420,23 @@ function Panel.Toggle()
 end
 
 function Panel.Restore()
-    if not ns.db.settings.cooldownWindowOpen then return end
-    if not detached then buildWindow() end
-    detached.frame:Show()
+    local settings = ns.db.settings
+    -- In 0.1.26 a collapsed title bar was still an open window.
+    if settings.cooldownCompact then settings.cooldownWindowOpen = false end
+    settings.cooldownCompact = nil
+    if settings.cooldownWindowOpen then
+        if not detached then buildWindow() end
+        detached.frame:Show()
+    else
+        Icon.UpdateVisibility()
+        Panel.Refresh()
+    end
 end
 
-function Panel.ResetPosition()
-    ns.db.settings.cooldownWindowPos = nil
-    if detached then place(detached.frame) end
+function Panel.SetIconEnabled(enabled)
+    ns.db.settings.cooldownIcon = enabled
+    Icon.UpdateVisibility()
+    Panel.Refresh()
 end
 
 Theme.OnChange(function()

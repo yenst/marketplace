@@ -5,7 +5,7 @@ Find who can craft it. A profession browser for WoW Forever.
 - **Guild:** everyone in your guild who runs Marketplace shares their recipes. Search across every profession or pick one, filter by member, and see who can craft a recipe, online first. Recipes are passed on between guildmates, so you also see crafters who haven't been online at the same time as you.
 - **Every recipe:** each profession also lists the recipes nobody in your guild has (under "Not in your guild", by required skill), and every recipe shows where to learn it: trainer and cost, vendor zones, quests, drops, reputation.
 - **Favorites:** right-click a recipe (or use the star in its details) to pin it at the top of the list.
-- **Guild cooldowns** on **All professions** show who is ready to craft and how long each remaining timer has to run. Use **Pop out** or `/mkt cd` to keep the tracker open while the browser is closed.
+- **Guild cooldowns** on **All professions** show who is ready to craft. A draggable icon keeps the ready count on screen when the browser is closed.
 - **Auctionator (optional):** reagent prices, what the mats cost, what you're short, shopping lists, an in-window **Auction House** tab (`/mkt ah`) to browse scanned prices on the go, and a **Check Guild** button to sync newer full scans across the guild (and into Auctionator).
 
 Slash command: `/marketplace` (or `/mkt`).
@@ -18,9 +18,13 @@ Open a profession to scan learned recipes. Marketplace also checks known spells 
 
 - Star a craft or right-click its row to pin **all crafters** for that craft under **Favorites** in both views. Recipe and Auction House stars stay separate.
 - Click an online guildmate to start a whisper. Click your own craft to see its Marketplace recipe when available. Shift-click any row to print its timer locally.
-- **Hide** gives the recipe list its full width back. **Pop out**, `/mkt cd` and `/mkt cooldowns` toggle the independent window. Drag its title bar, filter by **Online only** or **My characters**, or collapse it to the ready count. The window remembers its position, visibility and collapsed state.
+- The **beaver icon** appears at login. Its green number counts all ready timers. A gold star and border appear if an alt or a favorited craft is ready. Hover for names, with your alts first. Search and filters affect the list only.
+- Click the icon, **Pop out**, `/mkt cd` or `/mkt cooldowns` to toggle the list. Drag the icon or the list's title bar to move both. **Collapse**, the close button and Escape fold the list back to the same icon. Marketplace remembers its position and whether the list was open.
+- **Right-click the beaver** or check **Lock icon** in the list to prevent accidental drags on both handles. Left-click and hover still work. The lock persists across logins and can also be changed in either settings panel.
+- In **EllesmereUI**, type `/unlock`, move **Marketplace cooldowns** and save. In **DaylightUI**, use `/dui unlock`, move the same handle and finish with `/dui lock`. You can make these deliberate edits while the Marketplace lock is on. DaylightUI saves placements per profile. If you also lock the handle in DaylightUI, unlock it there first.
+- **Hide** gives the main recipe list its full width back. To hide the icon while folded, turn off **Keep cooldown icon** in **Guild & Settings** or **Keep Cooldown Icon** in `/mkt settings`. **Reset Position** restores the icon's default location and resets its DaylightUI mover, including its scale, when supported.
 
-Guildmates need a version with cooldown support. Each character sends its own craft IDs and ready times to the current guild at login, when timers change and when asked. **Refresh** requests fresh reports. The tracker includes your same-guild alts locally. Offline timers count down from the last report and can be out of date. Hover to see when a guildmate last reported. Reports disappear after a week or when a longer running timer ends, whichever comes later.
+Guildmates need a version with cooldown support. Each character sends its own craft IDs and ready times to the current guild at login, when timers change and when asked. **Refresh** requests fresh reports. The floating tracker also shows your saved alts outside the guild. Their timers stay local. Offline timers count down from the last report and can be out of date. Hover to see when a guildmate last reported. Reports disappear after a week or when a longer running timer ends, whichever comes later.
 
 ## Guild price sync
 
